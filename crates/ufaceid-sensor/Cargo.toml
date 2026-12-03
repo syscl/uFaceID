@@ -1,0 +1,18 @@
+[package]
+name = "ufaceid-sensor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ufaceid-sensor"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"
+ufaceid-proto = { path = "../ufaceid-proto" }
+ufaceid-camera = { path = "../ufaceid-camera" }
+ufaceid-ml = { path = "../ufaceid-ml" }
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1.12"

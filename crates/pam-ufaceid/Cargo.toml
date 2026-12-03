@@ -1,0 +1,12 @@
+[package]
+name = "pam-ufaceid"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "pam_ufaceid"
+crate-type = ["cdylib"]
+
+[dependencies]
+ufaceid-proto = { path = "../ufaceid-proto" }

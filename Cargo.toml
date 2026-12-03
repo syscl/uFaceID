@@ -1,0 +1,17 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/ufaceid-proto",
+    "crates/ufaceid-camera",
+    "crates/ufaceid-ml",
+    "crates/ufaceid-vault",
+    "crates/ufaceidd",
+    "crates/pam-ufaceid",
+    "crates/ufaceid-sensor",
+    "crates/macos-lockagent",
+]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2024"
+license = "GPL-3.0-only"

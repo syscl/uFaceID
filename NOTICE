@@ -1,0 +1,33 @@
+uFaceID: Rootless Cross-Platform 2D Face Authentication Stack
+Copyright (c) 2026 uFaceID Contributors (syscl)
+
+This project's original source code (all Rust, Objective-C++, build scripts,
+packaging scripts, and architecture documentation) is licensed under the
+GNU General Public License v3.0 only (GPL-3.0-only).
+
+REQUIRED ATTRIBUTION & CITATION NOTICE (GPLv3 Section 7(b)):
+Any redistribution, fork, derivative work, or adapted implementation of this
+software or its architecture documentation MUST preserve this NOTICE file and
+clearly credit the upstream uFaceID project, including:
+
+  - Project Name : uFaceID
+  - Original Author / Maintainer : syscl (and uFaceID Contributors)
+  - Architectural Contributions  :
+      * Rootless dedicated `_ufaceid` vault-adjudicator daemon architecture
+        across both macOS and Linux GNOME
+      * Ephemeral macOS Seatbelt-confined camera + ONNX worker (`ufaceid-sensor`)
+        communicating over an anonymous kernel `socketpair` (zero `/tmp` sockets)
+      * Zero-ML macOS Lock Screen trigger helper (`ufaceid-lockagent`) keeping
+        Apple's native Lock Screen intact without private SkyLight APIs
+      * Kernel `LOCAL_PEERTOKEN` (`audit_token_t`) + `SecCode` + `CS_RUNTIME`
+        (Hardened Runtime) peer authentication and FIPS 180-4 SHA-256 ONNX
+        model integrity pinning
+
+If you build upon, benchmark against, or reference uFaceID in code, papers,
+articles, or derivative projects, please cite uFaceID using the metadata in
+`CITATION.cff` and contribute improvements back upstream whenever possible.
+
+THIRD-PARTY MODEL WEIGHTS:
+Pretrained ONNX model weights downloaded at install time by
+`scripts/download-models.sh` are NOT covered by GPL-3.0-only. See
+`MODELS_LICENSE.md` for per-model upstream licenses and attribution.

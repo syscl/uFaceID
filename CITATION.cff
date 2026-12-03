@@ -1,0 +1,26 @@
+cff-version: 1.2.0
+title: "uFaceID: Rootless Cross-Platform 2D Face Authentication Stack for macOS and Linux GNOME"
+message: "If you use this software, its security architecture, or its biometric pipeline in your project or research, please cite it using these metadata."
+type: software
+authors:
+  - alias: syscl
+    name-suffix: "(uFaceID Creator)"
+version: "0.2.0"
+date-released: "2026-12-03"
+license: GPL-3.0-only
+keywords:
+  - face-recognition
+  - macos
+  - linux-gnome
+  - pam
+  - anti-spoofing
+  - onnx-runtime
+  - rust
+  - privilege-separation
+abstract: >
+  uFaceID is a rootless, privilege-separated cross-platform 2D face
+  authentication daemon and OS unlock stack for macOS and Linux GNOME written
+  in Rust, featuring an isolated `_ufaceid` ChaCha20-Poly1305 vault adjudicator,
+  ephemeral Seatbelt-sandboxed 1080p ONNX inference, 106-point eyes-open
+  attention gating, multi-scale RGB presentation attack detection, and native
+  Linux PAM integration.

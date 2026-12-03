@@ -1,0 +1,29 @@
+GNU GENERAL PUBLIC LICENSE
+Version 3, 29 June 2007
+
+Copyright (C) 2007 Free Software Foundation, Inc. <https://fsf.org/>
+Everyone is permitted to copy and distribute verbatim copies
+of this license document, but changing it is not allowed.
+
+This program (`uFaceID`) is free software: you can redistribute it and/or modify
+it under the terms of the GNU General Public License as published by the Free
+Software Foundation, version 3 of the License ONLY (`GPL-3.0-only`).
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU General Public License for more details.
+
+The full canonical text of the GNU General Public License version 3 is available at:
+https://www.gnu.org/licenses/gpl-3.0.txt
+
+ADDITIONAL TERMS UNDER SECTION 7(b) - PRESERVATION OF ATTRIBUTION NOTICES:
+In accordance with Section 7(b) of the GNU General Public License version 3,
+all redistributions and derivative works of this software MUST preserve the
+legal attribution notices and author/project credits specified in the `NOTICE`
+file accompanying this repository.
+
+SCOPE EXCLUSION FOR THIRD-PARTY MODEL WEIGHTS:
+Third-party pretrained neural network weights downloaded separately by
+`scripts/download-models.sh` are governed solely by their respective upstream
+licenses listed in `MODELS_LICENSE.md`.
