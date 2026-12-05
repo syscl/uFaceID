@@ -95,37 +95,63 @@ pub struct FaceEngine {
 
 impl FaceEngine {
     pub fn load(cfg: EngineConfig) -> Result<Self, MlError> {
-        sha256::verify_model_file(&cfg.detector_path, cfg.strict_integrity)?;
-        sha256::verify_model_file(&cfg.embedder_path, cfg.strict_integrity)?;
-
-        let detector = FaceDetector::load(&cfg.detector_path)?;
-        let embedder = FaceEmbedder::load(&cfg.embedder_path, cfg.embedder_norm)?;
-        let match_threshold = cfg
-            .match_threshold
-            .unwrap_or_else(|| embedder.default_threshold());
-
-        let landmarks106 = match &cfg.landmarks106_path {
-            Some(path) if path.exists() => {
-                Some(Landmarks106Model::load(path, cfg.strict_integrity)?)
-            }
-            _ => None,
-        };
-
         let existing_pads: Vec<PathBuf> = cfg
             .pad_paths
             .iter()
             .filter(|p| p.exists())
             .cloned()
             .collect();
-        let pad = if !existing_pads.is_empty() {
-            Some(PadEnsemble::load(&existing_pads, cfg.strict_integrity)?)
-        } else if cfg.liveness != LivenessMode::Off {
+        if existing_pads.is_empty() && cfg.liveness != LivenessMode::Off {
             return Err(MlError::ModelMissing(PathBuf::from(
                 "2.7_80x80_MiniFASNetV2.onnx (required for --liveness passive|strict)",
             )));
-        } else {
-            None
-        };
+        }
+
+        // Verify SHA-256 and compile/load all ONNX sessions in parallel across CPU/ANE cores so
+        // 5-model startup completes strictly inside the ~1.0s hardware camera ISP warmup window.
+        let (detector, embedder, landmarks106, pad) = std::thread::scope(|s| {
+            let det_h = s.spawn(|| -> Result<FaceDetector, MlError> {
+                sha256::verify_model_file(&cfg.detector_path, cfg.strict_integrity)?;
+                FaceDetector::load(&cfg.detector_path)
+            });
+            let emb_h = s.spawn(|| -> Result<FaceEmbedder, MlError> {
+                sha256::verify_model_file(&cfg.embedder_path, cfg.strict_integrity)?;
+                FaceEmbedder::load(&cfg.embedder_path, cfg.embedder_norm)
+            });
+            let lm_h = s.spawn(|| -> Result<Option<Landmarks106Model>, MlError> {
+                match &cfg.landmarks106_path {
+                    Some(path) if path.exists() => {
+                        Ok(Some(Landmarks106Model::load(path, cfg.strict_integrity)?))
+                    }
+                    _ => Ok(None),
+                }
+            });
+            let pad_h = s.spawn(|| -> Result<Option<PadEnsemble>, MlError> {
+                if !existing_pads.is_empty() {
+                    Ok(Some(PadEnsemble::load(&existing_pads, cfg.strict_integrity)?))
+                } else {
+                    Ok(None)
+                }
+            });
+
+            let detector = det_h
+                .join()
+                .map_err(|_| MlError::Runtime("detector load thread panicked".into()))??;
+            let embedder = emb_h
+                .join()
+                .map_err(|_| MlError::Runtime("embedder load thread panicked".into()))??;
+            let landmarks106 = lm_h
+                .join()
+                .map_err(|_| MlError::Runtime("landmarks106 load thread panicked".into()))??;
+            let pad = pad_h
+                .join()
+                .map_err(|_| MlError::Runtime("pad load thread panicked".into()))??;
+            Ok::<_, MlError>((detector, embedder, landmarks106, pad))
+        })?;
+
+        let match_threshold = cfg
+            .match_threshold
+            .unwrap_or_else(|| embedder.default_threshold());
 
         Ok(Self {
             detector,

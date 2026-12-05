@@ -5,8 +5,11 @@
 #import <CoreFoundation/CoreFoundation.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
+#import <IOKit/IOKitLib.h>
+#import <QuartzCore/QuartzCore.h>
 #import <Security/Security.h>
 
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <notify.h>
@@ -206,7 +209,7 @@ static bool post_unicode_units(const UniChar *units, size_t count) {
     CGEventKeyboardSetUnicodeString(down, static_cast<UniCharCount>(count), units);
     CGEventPost(kCGHIDEventTap, down);
 
-    usleep(3000);
+    usleep(2000);
 
     CGEventSetFlags(up, 0);
     CGEventPost(kCGHIDEventTap, up);
@@ -216,7 +219,7 @@ static bool post_unicode_units(const UniChar *units, size_t count) {
     return true;
 }
 
-static bool post_virtual_key(CGKeyCode keycode, useconds_t hold_us) {
+static bool post_virtual_key(CGKeyCode keycode, CGEventFlags flags, useconds_t hold_us) {
     CGEventSourceRef src = make_clean_source();
     CGEventRef down = CGEventCreateKeyboardEvent(src, keycode, true);
     CGEventRef up = CGEventCreateKeyboardEvent(src, keycode, false);
@@ -227,10 +230,12 @@ static bool post_virtual_key(CGKeyCode keycode, useconds_t hold_us) {
         return false;
     }
 
-    CGEventSetFlags(down, 0);
+    CGEventSetFlags(down, flags);
     CGEventSetIntegerValueField(down, kCGKeyboardEventAutorepeat, 0);
     CGEventPost(kCGHIDEventTap, down);
     usleep(hold_us);
+    // Always clear modifier flags on key-up so WindowServer's HIDSystemState never latches
+    // synthetic Command/Shift flags into subsequent keystrokes or modifier-held checks.
     CGEventSetFlags(up, 0);
     CGEventPost(kCGHIDEventTap, up);
 
@@ -252,6 +257,48 @@ static bool wait_modifiers_released(int max_ms) {
     return false;
 }
 
+static std::atomic<double> g_last_wake_media_time{0.0};
+static std::atomic<bool> g_wake_pending{false};
+
+static void record_wake_event() {
+    g_last_wake_media_time.store(CACurrentMediaTime(), std::memory_order_release);
+    g_wake_pending.store(true, std::memory_order_release);
+}
+
+static double iokit_hid_idle_seconds() {
+    static io_service_t hid_service = IO_OBJECT_NULL;
+    if (hid_service == IO_OBJECT_NULL) {
+        hid_service = IOServiceGetMatchingService(
+            kIOMainPortDefault,
+            IOServiceMatching("IOHIDSystem")
+        );
+    }
+    if (hid_service == IO_OBJECT_NULL) {
+        return -1.0;
+    }
+    CFTypeRef prop = IORegistryEntryCreateCFProperty(
+        hid_service,
+        CFSTR("HIDIdleTime"),
+        kCFAllocatorDefault,
+        0
+    );
+    if (!prop) {
+        return -1.0;
+    }
+    int64_t ns = -1;
+    if (CFGetTypeID(prop) == CFNumberGetTypeID()) {
+        CFNumberGetValue(static_cast<CFNumberRef>(prop), kCFNumberSInt64Type, &ns);
+    } else if (CFGetTypeID(prop) == CFDataGetTypeID() &&
+               CFDataGetLength(static_cast<CFDataRef>(prop)) == sizeof(int64_t)) {
+        std::memcpy(&ns, CFDataGetBytePtr(static_cast<CFDataRef>(prop)), sizeof(int64_t));
+    }
+    CFRelease(prop);
+    if (ns < 0) {
+        return -1.0;
+    }
+    return static_cast<double>(ns) / 1e9;
+}
+
 extern "C" {
 
 void ufaceid_la_init() {
@@ -259,7 +306,54 @@ void ufaceid_la_init() {
         // Connect to WindowServer / HIServices so AXUIElement APIs work (without showing a Dock icon).
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+
+        // Observe lid-open / system-wake / display-wake / screensaver-stop synchronously on the
+        // main run loop (pumped non-blockingly inside `ufaceid_la_take_wake_event()`).
+        static dispatch_once_t onceToken;
+        dispatch_once(&onceToken, ^{
+            NSNotificationCenter *wsnc = [[NSWorkspace sharedWorkspace] notificationCenter];
+            for (NSNotificationName name in @[
+                     NSWorkspaceDidWakeNotification,
+                     NSWorkspaceScreensDidWakeNotification,
+                 ]) {
+                [wsnc addObserverForName:name
+                                  object:nil
+                                   queue:nil
+                              usingBlock:^(NSNotification * _Nonnull note) {
+                    (void)note;
+                    record_wake_event();
+                }];
+            }
+
+            [[NSDistributedNotificationCenter defaultCenter]
+                addObserverForName:@"com.apple.screensaver.didstop"
+                            object:nil
+                             queue:nil
+                        usingBlock:^(NSNotification * _Nonnull note) {
+                (void)note;
+                record_wake_event();
+            }];
+        });
     }
+}
+
+/// Pumps pending main-runloop wake notifications non-blockingly and returns `true` if a
+/// system-wake (lid open), display-wake, or screensaver-stop fired within the last 4 seconds.
+bool ufaceid_la_take_wake_event() {
+    @autoreleasepool {
+        for (int i = 0; i < 16; ++i) {
+            CFRunLoopRunResult res = CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.0, true);
+            if (res != kCFRunLoopRunHandledSource) {
+                break;
+            }
+        }
+    }
+    if (!g_wake_pending.exchange(false, std::memory_order_acq_rel)) {
+        return false;
+    }
+    double ts = g_last_wake_media_time.load(std::memory_order_acquire);
+    double age = CACurrentMediaTime() - ts;
+    return age >= 0.0 && age <= 4.0;
 }
 
 bool ufaceid_la_is_ax_trusted(bool prompt) {
@@ -295,6 +389,13 @@ double ufaceid_la_seconds_since_last_hid_input() {
     if (r < best) best = r;
     if (o < best) best = o;
     if (s < best) best = s;
+
+    // Prefer real-time IOKit HIDIdleTime when available to avoid WindowServer's ~0.5s
+    // timestamp quantization delay on physical keyboard/trackpad triggers.
+    double iokit_idle = iokit_hid_idle_seconds();
+    if (iokit_idle >= 0.0 && iokit_idle < best) {
+        best = iokit_idle;
+    }
     return best;
 }
 
@@ -304,18 +405,22 @@ double ufaceid_la_seconds_since_last_keydown() {
 
 int32_t ufaceid_la_preflight_loginwindow(int32_t *out_ax_err) {
     int32_t reason = 0;
-    verify_loginwindow_secure_field(true, &reason, out_ax_err);
+    verify_loginwindow_secure_field(false, &reason, out_ax_err);
     return reason;
 }
 
 /// Injects UTF-16 password code units character-by-character into Apple-signed `com.apple.loginwindow`,
 /// re-verifying focus before EVERY unit, and scrubs all transient buffers via `memset_s`.
+/// When `clear_existing` is `true` (e.g. user pressed `q` or typed arbitrary characters like
+/// `advgdtfewt` before/during face scan), clears the entire focused secure text field using
+/// layout-independent Cocoa bindings (`Cmd+Right` -> `Cmd+Shift+Left` -> `Delete` -> `Cmd+Delete`)
+/// before entering the escrowed password.
 /// Returns 0 on success, negative error code on fail-closed abort.
-int32_t ufaceid_la_inject_utf16(const uint16_t *units, size_t len) {
+int32_t ufaceid_la_inject_utf16(const uint16_t *units, size_t len, bool clear_existing) {
     if (!units || len == 0 || len > 512) return -10;
 
     int32_t reason = 0;
-    if (!verify_loginwindow_secure_field(true, &reason, nullptr)) {
+    if (!verify_loginwindow_secure_field(!clear_existing, &reason, nullptr)) {
         return reason;
     }
     if (!wait_modifiers_released(600)) {
@@ -332,7 +437,8 @@ int32_t ufaceid_la_inject_utf16(const uint16_t *units, size_t len) {
         if (locked_mem) munlock(buf.data(), len * sizeof(UniChar));
     };
 
-    // Reveal hidden Touch ID Lock Screen password box cleanly ("a" + Backspace) before char #1.
+    // Reveal hidden Touch ID Lock Screen password box cleanly with `'a'` so the secure text field
+    // is visible and guaranteed non-empty before clearing and typing char #1.
     if (!verify_loginwindow_secure_field(false, &reason, nullptr)) {
         scrub();
         return reason;
@@ -355,11 +461,60 @@ int32_t ufaceid_la_inject_utf16(const uint16_t *units, size_t len) {
         scrub();
         return reason;
     }
-    if (!post_virtual_key(kVK_Delete, 5000)) {
-        scrub();
-        return -9;
+
+    if (clear_existing) {
+        // Clear arbitrary pre-existing input + our `'a'` reveal char on any keyboard layout:
+        //   1. Cmd+RightArrow (`moveToRightEndOfLine:`)
+        //   2. Cmd+Delete (`deleteToBeginningOfLine:`)
+        //   3. Cmd+Shift+LeftArrow (`moveToLeftEndOfLineAndModifySelection:`)
+        //   4. Plain Delete (`deleteBackward:`, flags = 0) LAST so HIDSystemState stays 0.
+        if (!post_virtual_key(kVK_RightArrow, kCGEventFlagMaskCommand, 4000)) {
+            scrub();
+            return -9;
+        }
+        usleep(18000);
+        if (!verify_loginwindow_secure_field(false, &reason, nullptr)) {
+            scrub();
+            return reason;
+        }
+        if (!post_virtual_key(kVK_Delete, kCGEventFlagMaskCommand, 4000)) {
+            scrub();
+            return -9;
+        }
+        usleep(18000);
+        if (!verify_loginwindow_secure_field(false, &reason, nullptr)) {
+            scrub();
+            return reason;
+        }
+        if (!post_virtual_key(
+                kVK_LeftArrow,
+                kCGEventFlagMaskCommand | kCGEventFlagMaskShift,
+                4000)) {
+            scrub();
+            return -9;
+        }
+        usleep(18000);
+        if (!verify_loginwindow_secure_field(false, &reason, nullptr)) {
+            scrub();
+            return reason;
+        }
+        if (!post_virtual_key(kVK_Delete, 0, 4000)) {
+            scrub();
+            return -9;
+        }
+        usleep(25000);
+        // Allow WindowServer's HIDSystemState modifier mask to settle cleanly to 0 before typing.
+        if (!wait_modifiers_released(150)) {
+            scrub();
+            return -8;
+        }
+    } else {
+        if (!post_virtual_key(kVK_Delete, 0, 4000)) {
+            scrub();
+            return -9;
+        }
+        usleep(30000);
     }
-    usleep(35000);
 
     // Inject per Unicode scalar (keeping UTF-16 surrogate pairs together), re-checking focus every step!
     size_t i = 0;
@@ -381,7 +536,7 @@ int32_t ufaceid_la_inject_utf16(const uint16_t *units, size_t len) {
             scrub();
             return -9;
         }
-        usleep(12000);
+        usleep(6000);
         i += step;
     }
 
@@ -391,7 +546,7 @@ int32_t ufaceid_la_inject_utf16(const uint16_t *units, size_t len) {
     if (!verify_loginwindow_secure_field(false, &reason, nullptr)) {
         return reason;
     }
-    if (!post_virtual_key(kVK_Return, 10000)) {
+    if (!post_virtual_key(kVK_Return, 0, 10000)) {
         return -9;
     }
     return 0;

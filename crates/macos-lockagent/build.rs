@@ -29,6 +29,8 @@ fn main() {
             "CoreFoundation",
             "CoreGraphics",
             "Foundation",
+            "IOKit",
+            "QuartzCore",
             "Security",
         ] {
             println!("cargo:rustc-link-lib=framework={fw}");

@@ -180,18 +180,51 @@ pub fn sha256_hex_bytes(data: &[u8]) -> String {
     to_hex(&hasher.finalize())
 }
 
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct CcSha256Ctx {
+    state: [u32; 26],
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn CC_SHA256_Init(c: *mut CcSha256Ctx) -> std::ffi::c_int;
+    fn CC_SHA256_Update(c: *mut CcSha256Ctx, data: *const std::ffi::c_void, len: u32) -> std::ffi::c_int;
+    fn CC_SHA256_Final(md: *mut u8, c: *mut CcSha256Ctx) -> std::ffi::c_int;
+}
+
 pub fn sha256_hex_file(path: &Path) -> io::Result<String> {
     let mut file = File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
+    let mut buf = vec![0u8; 256 * 1024];
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut ctx = CcSha256Ctx { state: [0u32; 26] };
+        unsafe { CC_SHA256_Init(&mut ctx) };
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            unsafe { CC_SHA256_Update(&mut ctx, buf.as_ptr().cast(), n as u32) };
         }
-        hasher.update(&buf[..n]);
+        let mut out = [0u8; 32];
+        unsafe { CC_SHA256_Final(out.as_mut_ptr(), &mut ctx) };
+        Ok(to_hex(&out))
     }
-    Ok(to_hex(&hasher.finalize()))
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut hasher = Sha256::new();
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        Ok(to_hex(&hasher.finalize()))
+    }
 }
 
 fn to_hex(bytes: &[u8; 32]) -> String {
