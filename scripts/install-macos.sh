@@ -39,6 +39,15 @@ PAM_DEST="/usr/local/lib/pam/pam_ufaceid.so"
 LIVENESS="${LIVENESS:-passive}"
 WAIT_FOR_INPUT="${WAIT_FOR_INPUT:-1}"
 LOCAL_CERT_CN="${CODESIGN_IDENTITY:-uFaceID Local Signing}"
+HOST_ARCH="$(/usr/bin/uname -m)"
+if [ "$HOST_ARCH" = "arm64" ]; then
+  RUST_ARCH="aarch64"
+else
+  RUST_ARCH="$HOST_ARCH"
+fi
+ORT_X64_VERSION="1.23.2"
+ORT_X64_DIR="${ORT_LIB_PATH:-$ROOT_DIR/target/ort-x86_64}"
+ORT_X64_DYLIB_NAME="libonnxruntime.${ORT_X64_VERSION}.dylib"
 
 need_root() {
   if [ "$(/usr/bin/id -u)" -ne 0 ]; then
@@ -166,11 +175,30 @@ resolve_cargo() {
     command -v cargo
   elif [ -n "$user_home" ] && [ -x "$user_home/.cargo/bin/cargo" ]; then
     echo "$user_home/.cargo/bin/cargo"
+  elif [ -n "$user_home" ] && [ -x "$user_home/.rustup/toolchains/stable-${RUST_ARCH}-apple-darwin/bin/cargo" ]; then
+    echo "$user_home/.rustup/toolchains/stable-${RUST_ARCH}-apple-darwin/bin/cargo"
   elif [ -n "$user_home" ] && [ -x "$user_home/.rustup/toolchains/stable-aarch64-apple-darwin/bin/cargo" ]; then
     echo "$user_home/.rustup/toolchains/stable-aarch64-apple-darwin/bin/cargo"
+  elif [ -n "$user_home" ] && [ -x "$user_home/.rustup/toolchains/stable-x86_64-apple-darwin/bin/cargo" ]; then
+    echo "$user_home/.rustup/toolchains/stable-x86_64-apple-darwin/bin/cargo"
   else
     echo "error: cargo not found; install Rust or pass CARGO=/path/to/cargo" >&2
     exit 1
+  fi
+}
+
+prepare_ort_x64() {
+  if [ "$HOST_ARCH" != "x86_64" ]; then
+    return
+  fi
+  if [ -n "${ORT_LIB_PATH:-}" ]; then
+    echo "==> Using caller-supplied ORT_LIB_PATH=${ORT_LIB_PATH} for macOS x86_64"
+    return
+  fi
+  if [ -n "${SUDO_USER:-}" ]; then
+    /usr/bin/sudo -u "$SUDO_USER" bash "$ROOT_DIR/scripts/fetch-ort-macos-x64.sh" "$ORT_X64_DIR"
+  else
+    bash "$ROOT_DIR/scripts/fetch-ort-macos-x64.sh" "$ORT_X64_DIR"
   fi
 }
 
@@ -179,12 +207,22 @@ build_release() {
   cargo_bin="${CARGO:-$(resolve_cargo)}"
   toolchain_dir="$(dirname "$cargo_bin")"
   build_path="${toolchain_dir}:/usr/bin:/bin:/usr/sbin:/sbin"
-  echo "==> Building hardened uFaceID release binaries..."
+
+  prepare_ort_x64
+
+  local -a extra_env=()
+  if [ "$HOST_ARCH" = "x86_64" ]; then
+    extra_env+=( "ORT_LIB_PATH=${ORT_X64_DIR}" "ORT_PREFER_DYNAMIC_LINK=1" )
+  fi
+
+  echo "==> Building hardened uFaceID release binaries (${HOST_ARCH})..."
   if [ -n "${SUDO_USER:-}" ]; then
     /usr/bin/sudo -u "$SUDO_USER" env PATH="$build_path" RUSTC="${toolchain_dir}/rustc" \
+      "${extra_env[@]}" \
       "$cargo_bin" build --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --release
   else
     env PATH="$build_path" RUSTC="${toolchain_dir}/rustc" \
+      "${extra_env[@]}" \
       "$cargo_bin" build --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --release
   fi
 }
@@ -353,17 +391,84 @@ case "$cmd" in
 
     CAMERA_ENTITLEMENTS="$ROOT_DIR/crates/ufaceid-sensor/entitlements.plist"
 
-    /usr/bin/install -m 0755 -o root -g wheel "$ROOT_DIR/target/release/ufaceid" "$CLI_DEST"
-    codesign_hardened "$CLI_DEST" "io.ufaceid.cli" "$CAMERA_ENTITLEMENTS"
-
-    /usr/bin/install -m 0755 -o root -g wheel "$ROOT_DIR/target/release/ufaceidd" "$DAEMON_BIN"
-    codesign_hardened "$DAEMON_BIN" "io.ufaceid.daemon"
-
+    # Always sign the zero-ML lockagent with strict Hardened Runtime + Library Validation ON.
     /usr/bin/install -m 0755 -o root -g wheel "$ROOT_DIR/target/release/ufaceid-lockagent" "$AGENT_BIN"
     codesign_hardened "$AGENT_BIN" "io.ufaceid.lockagent" "$CAMERA_ENTITLEMENTS"
 
+    # On x86_64 macOS, install the dynamically-linked libonnxruntime dylib into root-owned
+    # `/usr/local/libexec/ufaceid/`. If signing with a paid Apple Developer ID (TeamIdentifier
+    # present), re-sign the dylib with the same Team ID so Library Validation stays ON; if using
+    # the $0 local self-signed cert (TeamIdentifier=not set), preserve Microsoft's Apple-notarized
+    # signature and grant `disable-library-validation` ONLY to the 3 ML binaries (keeping
+    # `CS_RUNTIME` ON and `allow-dyld-environment-variables` OFF).
+    ENT_TMPDIR=""
+    CLI_ENTITLEMENTS="$CAMERA_ENTITLEMENTS"
+    SENSOR_ENTITLEMENTS="$CAMERA_ENTITLEMENTS"
+    DAEMON_ENTITLEMENTS=""
+    INSTALLED_ORT_DYLIB=""
+
+    if [ "$HOST_ARCH" = "x86_64" ]; then
+      local_ort_src=""
+      if [ -f "${ORT_X64_DIR}/${ORT_X64_DYLIB_NAME}" ]; then
+        local_ort_src="${ORT_X64_DIR}/${ORT_X64_DYLIB_NAME}"
+      else
+        local_ort_src="$(find "$ORT_X64_DIR" -maxdepth 1 -type f -name 'libonnxruntime*.dylib' | head -n 1 || true)"
+      fi
+      if [ -n "$local_ort_src" ]; then
+        local_ort_base="$(basename "$local_ort_src")"
+        INSTALLED_ORT_DYLIB="${LIBEXEC_DIR}/${local_ort_base}"
+        /usr/bin/install -m 0755 -o root -g wheel "$local_ort_src" "$INSTALLED_ORT_DYLIB"
+        ln -sf "$local_ort_base" "${LIBEXEC_DIR}/libonnxruntime.dylib"
+
+        if /usr/bin/codesign -dvv "$AGENT_BIN" 2>&1 | /usr/bin/grep -Eq '^TeamIdentifier=[A-Z0-9]{10}$'; then
+          /usr/bin/codesign --force --sign "$SIGN_IDENTITY" "$INSTALLED_ORT_DYLIB" >/dev/null
+        else
+          /usr/bin/codesign --verify --strict "$INSTALLED_ORT_DYLIB" >/dev/null 2>&1 || true
+          ENT_TMPDIR="$(/usr/bin/mktemp -d /tmp/ufaceid-ent.XXXXXX)"
+          chmod 0700 "$ENT_TMPDIR"
+          trap 'rm -rf "$ENT_TMPDIR"' EXIT
+          cat > "${ENT_TMPDIR}/ml-camera.plist" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>com.apple.security.device.camera</key>
+    <true/>
+    <key>com.apple.security.cs.disable-library-validation</key>
+    <true/>
+</dict>
+</plist>
+EOF
+          cat > "${ENT_TMPDIR}/ml-daemon.plist" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>com.apple.security.cs.disable-library-validation</key>
+    <true/>
+</dict>
+</plist>
+EOF
+          CLI_ENTITLEMENTS="${ENT_TMPDIR}/ml-camera.plist"
+          SENSOR_ENTITLEMENTS="${ENT_TMPDIR}/ml-camera.plist"
+          DAEMON_ENTITLEMENTS="${ENT_TMPDIR}/ml-daemon.plist"
+        fi
+      fi
+    fi
+
+    /usr/bin/install -m 0755 -o root -g wheel "$ROOT_DIR/target/release/ufaceid" "$CLI_DEST"
+    codesign_hardened "$CLI_DEST" "io.ufaceid.cli" "$CLI_ENTITLEMENTS"
+
+    /usr/bin/install -m 0755 -o root -g wheel "$ROOT_DIR/target/release/ufaceidd" "$DAEMON_BIN"
+    codesign_hardened "$DAEMON_BIN" "io.ufaceid.daemon" "$DAEMON_ENTITLEMENTS"
+
     /usr/bin/install -m 0755 -o root -g wheel "$ROOT_DIR/target/release/ufaceid-sensor" "$SENSOR_BIN"
-    codesign_hardened "$SENSOR_BIN" "io.ufaceid.sensor" "$CAMERA_ENTITLEMENTS"
+    codesign_hardened "$SENSOR_BIN" "io.ufaceid.sensor" "$SENSOR_ENTITLEMENTS"
+
+    if [ -n "$ENT_TMPDIR" ]; then
+      rm -rf "$ENT_TMPDIR"
+      trap - EXIT
+    fi
 
     for b in "$AGENT_BIN" "$SENSOR_BIN"; do
       if ! /usr/bin/otool -P "$b" | /usr/bin/grep -q "NSCameraUseContinuityCameraDeviceType"; then
@@ -377,10 +482,13 @@ case "$cmd" in
     install_services
 
     echo ""
-    echo "==> Hardened rootless uFaceID installed on macOS!"
+    echo "==> Hardened rootless uFaceID installed on macOS (${HOST_ARCH})!"
     echo "    Vault Daemon    : $DAEMON_BIN (user=${SERVICE_USER}, rootless, mode=vault)"
     echo "    Lock Agent      : $AGENT_BIN (zero-ML, Hardened Runtime, wait-for-input ON)"
     echo "    Sensor Worker   : $SENSOR_BIN (Seatbelt sandboxed, private socketpair, SHA-256 models)"
+    if [ -n "$INSTALLED_ORT_DYLIB" ]; then
+      echo "    ONNX Runtime    : $INSTALLED_ORT_DYLIB (x86_64, root-owned, AVX2 CPU EP default)"
+    fi
     echo "    Signing Identity: $SIGN_IDENTITY (CS_RUNTIME enabled)"
     echo "    Dedicated Vault : $VAULT_DIR (0700 ${SERVICE_USER}, Time Machine excluded)"
     echo "    macOS sudo auth : Use Apple's native SEP-backed pam_tid.so in /etc/pam.d/sudo_local"
@@ -439,6 +547,7 @@ case "$cmd" in
       /bin/launchctl bootout "gui/$local_uid" "$AGENT_PLIST" >/dev/null 2>&1 || true
     fi
     rm -f "$DAEMON_PLIST" "$AGENT_PLIST" "$CLI_DEST" "$DAEMON_BIN" "$AGENT_BIN" "$SENSOR_BIN" \
+      "${LIBEXEC_DIR}"/libonnxruntime*.dylib \
       "$SOCKET_PATH" /var/run/ufaceid.sock /tmp/ufaceid-sensor.sock /tmp/ufaceid-lockagent.log
     rmdir "$RUN_DIR" "$LIBEXEC_DIR" >/dev/null 2>&1 || true
     rm -rf /usr/local/share/ufaceid "$LOG_DIR"

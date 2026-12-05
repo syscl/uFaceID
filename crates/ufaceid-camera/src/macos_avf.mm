@@ -138,19 +138,27 @@ static bool is_trusted_physical_cmio_device(AVCaptureDevice *device, bool allow_
 static AVCaptureDevice *select_physical_camera() {
     // Fast path: query the built-in camera directly first so macOS does NOT spin up
     // External / Continuity Camera Bluetooth+Wi-Fi discovery (~160 ms saved per unlock!).
+    // Allow `Apple Inc.` USB transport on BuiltInWideAngleCamera for pre-T2 Intel Macs whose
+    // internal FaceTime HD camera is attached over the internal USB bus.
     AVCaptureDevice *builtIn = [AVCaptureDevice
         defaultDeviceWithDeviceType:AVCaptureDeviceTypeBuiltInWideAngleCamera
                           mediaType:AVMediaTypeVideo
                            position:AVCaptureDevicePositionUnspecified];
-    if (builtIn && is_trusted_physical_cmio_device(builtIn, false)) {
+    if (builtIn && is_trusted_physical_cmio_device(builtIn, true)) {
         return builtIn;
     }
 
-    // Fallback (e.g. Mac mini / Mac Studio with an Apple Studio Display camera):
-    NSArray<AVCaptureDeviceType> *types = @[
-        AVCaptureDeviceTypeBuiltInWideAngleCamera,
-        AVCaptureDeviceTypeExternal
-    ];
+    // Fallback (e.g. Mac mini / Mac Studio / Mac Pro with an Apple Studio Display camera):
+    NSMutableArray<AVCaptureDeviceType> *types =
+        [NSMutableArray arrayWithObject:AVCaptureDeviceTypeBuiltInWideAngleCamera];
+    if (@available(macOS 14.0, *)) {
+        [types addObject:AVCaptureDeviceTypeExternal];
+    } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        [types addObject:AVCaptureDeviceTypeExternalUnknown];
+#pragma clang diagnostic pop
+    }
     AVCaptureDeviceDiscoverySession *discovery =
         [AVCaptureDeviceDiscoverySession discoverySessionWithDeviceTypes:types
                                                                mediaType:AVMediaTypeVideo

@@ -188,7 +188,11 @@ mod macos_agent {
             .arg("--liveness")
             .arg(liveness)
             .arg("--timeout-ms")
-            .arg("5500")
+            .arg(if cfg!(target_arch = "x86_64") {
+                "8000"
+            } else {
+                "5500"
+            })
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::inherit());

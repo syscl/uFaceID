@@ -4,13 +4,15 @@
 
 No runtime `root` daemon. No private macOS SkyLight UI hacks. No Apple Vision or vendor-locked ML formats. No Touch ID or Apple Watch breakage. No Xcode or paid $99/year Apple Developer certificate required. No Python or OpenCV bloat.
 
-`uFaceID` is built around a generic, platform-agnostic **Rust + C++** biometrics engine powered by **ONNX Runtime (`ort`)**, decoupled cleanly from OS-specific layers. Rather than tying recognition, landmarks, or anti-spoofing to Apple's proprietary ML stack, the exact same SHA-256-verified neural pipeline runs across macOS and Linux GNOME behind thin native system adapters, treating camera capture, neural inference, and credential storage as isolated trust domains. *(Currently tested on ARM64 macOS and Linux; x86_64 support is coming very soon.)*
+`uFaceID` is built around a generic, platform-agnostic **Rust + C++** biometrics engine powered by **ONNX Runtime (`ort`)**, decoupled cleanly from OS-specific layers. Rather than tying recognition, landmarks, or anti-spoofing to Apple's proprietary ML stack, the exact same SHA-256-verified neural pipeline runs across **macOS (Apple Silicon `arm64` & Intel `x86_64`)** and **Linux GNOME** behind thin native system adapters, treating camera capture, neural inference, and credential storage as isolated trust domains.
 
 ---
 
 ## Quick Start: macOS
 
-Requires Rust (`cargo`) and Xcode Command Line Tools (`xcode-select --install`). No Xcode IDE or paid Apple Developer account needed. *(x86_64 macOS support coming very soon.)*
+Requires Rust (`cargo`) and Xcode Command Line Tools (`xcode-select --install`).
+
+*(On Apple Silicon, `uFaceID` accelerates via CoreML/ANE automatically. On Intel `x86_64` Macs, `scripts/install-macos.sh` automatically fetches and SHA-256-verifies  signed `osx-x64` ONNX Runtime `1.23.2` and runs on multi-threaded AVX2/FMA CPU EP by default — set `UFACEID_MACOS_COREML=1` to opt into CoreML on discrete GPUs.)*
 
 ```bash
 git clone https://github.com/syscl/uFaceID.git

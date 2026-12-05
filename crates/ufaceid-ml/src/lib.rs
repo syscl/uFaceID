@@ -373,8 +373,29 @@ pub(crate) fn build_session(model_path: &Path) -> Result<Session, MlError> {
     build_session_with_integrity(model_path, false)
 }
 
+/// Determines whether macOS ONNX sessions should attach the CoreML Execution Provider.
+///
+/// - Apple Silicon (`aarch64`): enabled by default (Apple Neural Engine makes CoreML ~10x faster).
+/// - Intel (`x86_64`): disabled by default (no ANE; ONNX Runtime's AVX2/FMA CPU EP avoids long
+///   Metal/BNNS graph compiles and runs deterministically with batched Flip-TTA).
+/// - Override explicitly with `UFACEID_MACOS_COREML=1|0`.
+#[cfg(target_os = "macos")]
+pub(crate) fn macos_use_coreml() -> bool {
+    if let Ok(val) = std::env::var("UFACEID_MACOS_COREML") {
+        let v = val.trim().to_ascii_lowercase();
+        if matches!(v.as_str(), "1" | "true" | "yes" | "on") {
+            return true;
+        }
+        if matches!(v.as_str(), "0" | "false" | "no" | "off") {
+            return false;
+        }
+    }
+    cfg!(target_arch = "aarch64")
+}
+
 /// Builds an ONNX Runtime session with hardware acceleration:
-///   - macOS: CoreML Execution Provider (Apple Neural Engine + GPU) with CPU fallback
+///   - macOS ARM64: CoreML Execution Provider (Apple Neural Engine + GPU) with CPU fallback
+///   - macOS x86_64: Multi-threaded AVX2/FMA CPU EP by default (opt-in CoreML via `UFACEID_MACOS_COREML=1`)
 ///   - Linux: optional OpenVINO / CUDA feature EPs with fast multi-threaded CPU fallback
 pub(crate) fn build_session_with_integrity(
     model_path: &Path,
@@ -387,15 +408,26 @@ pub(crate) fn build_session_with_integrity(
         sha256::verify_model_file(model_path, true)?;
     }
 
-    let builder = Session::builder()
-        .map_err(|e| MlError::Runtime(e.to_string()))?
-        .with_optimization_level(GraphOptimizationLevel::Level3)
-        .map_err(|e| MlError::Runtime(e.to_string()))?
-        .with_intra_threads(4)
-        .map_err(|e| MlError::Runtime(e.to_string()))?;
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    let intra_threads = std::thread::available_parallelism()
+        .map(|n| (n.get() / 2).clamp(2, 6))
+        .unwrap_or(4);
+    #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+    let intra_threads = 4;
+
+    let make_base_builder = || -> Result<ort::session::builder::SessionBuilder, MlError> {
+        Session::builder()
+            .map_err(|e| MlError::Runtime(e.to_string()))?
+            .with_optimization_level(GraphOptimizationLevel::Level3)
+            .map_err(|e| MlError::Runtime(e.to_string()))?
+            .with_intra_threads(intra_threads)
+            .map_err(|e| MlError::Runtime(e.to_string()))
+    };
+
+    let builder = make_base_builder()?;
 
     #[cfg(target_os = "macos")]
-    let mut builder = {
+    let mut builder = if macos_use_coreml() {
         let mut coreml = ort::ep::CoreML::default()
             .with_static_input_shapes(true)
             .with_model_format(ort::ep::coreml::ModelFormat::MLProgram)
@@ -408,9 +440,12 @@ pub(crate) fn build_session_with_integrity(
             let _ = std::fs::set_permissions(&cache_dir, std::fs::Permissions::from_mode(0o700));
             coreml = coreml.with_model_cache_dir(cache_dir.to_string_lossy());
         }
+        match builder.with_execution_providers([coreml.build()]) {
+            Ok(b) => b,
+            Err(_) => make_base_builder()?,
+        }
+    } else {
         builder
-            .with_execution_providers([coreml.build()])
-            .map_err(|e| MlError::Runtime(e.to_string()))?
     };
 
     #[cfg(all(target_os = "linux", feature = "openvino"))]

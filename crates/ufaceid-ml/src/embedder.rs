@@ -85,17 +85,21 @@ impl FaceEmbedder {
             .filter(|&d| d > 0)
             .map(|d| d as usize)
             .unwrap_or(512);
-        // On macOS CoreML EP, static batch=1 avoids expensive dynamic-shape recompilations
-        // on Apple Neural Engine (2 x static batch=1 is ~100x faster than dynamic batch=2!).
+        // On macOS CoreML EP (Apple Silicon ANE), static batch=1 avoids expensive dynamic-shape
+        // recompilations (2 x static batch=1 is ~100x faster than dynamic batch=2!).
+        // On CPU EP (Intel x86_64 macOS & Linux), batched batch=2 Flip-TTA improves BLAS cache reuse.
         #[cfg(target_os = "macos")]
-        let batch_is_dynamic = false;
+        let allow_dynamic_batch2 = !crate::macos_use_coreml();
         #[cfg(not(target_os = "macos"))]
-        let batch_is_dynamic = session
-            .inputs()
-            .first()
-            .and_then(|i| i.dtype().tensor_shape())
-            .and_then(|s| s.first().copied())
-            .is_some_and(|b| b <= 0 || b == 2);
+        let allow_dynamic_batch2 = true;
+
+        let batch_is_dynamic = allow_dynamic_batch2
+            && session
+                .inputs()
+                .first()
+                .and_then(|i| i.dtype().tensor_shape())
+                .and_then(|s| s.first().copied())
+                .is_some_and(|b| b <= 0 || b == 2);
         let model_tag = format!("{}-{dim}", norm.tag_prefix());
 
         Ok(Self {
