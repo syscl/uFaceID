@@ -33,7 +33,7 @@ mod macos_agent {
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
     use std::thread;
-    use std::time::{Duration, Instant};
+    use std::time::{Duration, Instant, SystemTime};
 
     use ufaceid_proto::{
         SensorSample, UnlockVerdict, Verdict, current_euid, default_socket_path, lookup_username,
@@ -45,13 +45,18 @@ mod macos_agent {
 
     unsafe extern "C" {
         fn ufaceid_la_init();
+        fn ufaceid_la_take_wake_event() -> bool;
         fn ufaceid_la_is_ax_trusted(prompt: bool) -> bool;
         fn ufaceid_la_is_session_locked() -> bool;
         fn ufaceid_la_is_display_asleep() -> bool;
         fn ufaceid_la_seconds_since_last_hid_input() -> f64;
         fn ufaceid_la_seconds_since_last_keydown() -> f64;
         fn ufaceid_la_preflight_loginwindow(out_ax_err: *mut i32) -> i32;
-        fn ufaceid_la_inject_utf16(units: *const u16, len: usize) -> i32;
+        fn ufaceid_la_inject_utf16(
+            units: *const u16,
+            len: usize,
+            clear_existing: bool,
+        ) -> i32;
         fn ufaceid_la_prompt_password_update(
             username: *const std::ffi::c_char,
             subtitle: *const std::ffi::c_char,
@@ -312,19 +317,56 @@ mod macos_agent {
             ax_ok
         );
 
+        let max_injection_retries: u32 = cfg.max_failures.max(1);
+
+        let epoch = Instant::now();
+        let now_s = || epoch.elapsed().as_secs_f64();
+        // macOS quantizes `CGEventSourceSecondsSinceLastEventType(..., kCGEventKeyDown)` to 0.5 s
+        // buckets and publishes updates after bucket close. Tracking the monotonic timestamp
+        // `now_s() - key_idle` cleanly distinguishes: (a) no keyDown, (b) single trigger keyDown
+        // at gate-open/wake, and (c) active manual typing during scan.
+        let current_keydown_ts = || -> Option<f64> {
+            let ki = unsafe { ufaceid_la_seconds_since_last_keydown() };
+            if ki.is_finite() && ki >= 0.0 {
+                Some(now_s() - ki)
+            } else {
+                None
+            }
+        };
+
         let mut was_locked = false;
         let mut locked_at: Option<Instant> = None;
         let mut injected_at: Option<Instant> = None;
+        let mut injection_attempts_this_lock: u32 = 0;
+        let mut logged_injection_failure = false;
+        let mut force_clear_existing = false;
         let mut needs_password_update = false;
         let mut gate_open = false;
+        let mut gate_armed = false;
+        let mut gate_opened_at: Option<Instant> = None;
+        let mut prev_hid_idle: f64 = 0.0;
+        let mut baseline_kd_ts: Option<f64> = None;
+        let mut wake_triggered_by_keydown = false;
+        let mut display_was_asleep = false;
         let mut logged_gate_wait = false;
         let mut logged_display_asleep = false;
         let mut failures: u32 = 0;
         let mut next_attempt_at = Instant::now();
         let mut warned_ax = false;
         let mut last_preflight_code: i32 = 0;
+        let mut last_wall = SystemTime::now();
 
         loop {
+            // Detect deep system sleep / clamshell lid-open via wall-clock discontinuity (> 3 s jump
+            // across a short poll tick) in addition to NSWorkspace wake notifications and CGDisplayIsAsleep.
+            let now_wall = SystemTime::now();
+            let sleep_jumped = now_wall
+                .duration_since(last_wall)
+                .map(|d| d >= Duration::from_secs(3))
+                .unwrap_or(false);
+            last_wall = now_wall;
+
+            let wake_notified = unsafe { ufaceid_la_take_wake_event() };
             let locked = unsafe { ufaceid_la_is_session_locked() };
 
             if !locked {
@@ -339,13 +381,22 @@ mod macos_agent {
                 was_locked = false;
                 locked_at = None;
                 injected_at = None;
+                injection_attempts_this_lock = 0;
+                logged_injection_failure = false;
+                force_clear_existing = false;
                 gate_open = false;
+                gate_armed = false;
+                gate_opened_at = None;
+                prev_hid_idle = 0.0;
+                baseline_kd_ts = None;
+                wake_triggered_by_keydown = false;
+                display_was_asleep = false;
                 logged_gate_wait = false;
                 logged_display_asleep = false;
                 failures = 0;
                 warned_ax = false;
                 last_preflight_code = 0;
-                thread::sleep(Duration::from_millis(250));
+                thread::sleep(Duration::from_millis(200));
                 continue;
             }
 
@@ -353,72 +404,176 @@ mod macos_agent {
                 was_locked = true;
                 locked_at = Some(Instant::now());
                 injected_at = None;
-                gate_open = !cfg.wait_for_input;
+                injection_attempts_this_lock = 0;
+                logged_injection_failure = false;
+                force_clear_existing = false;
+                let woke_into_lock = wake_notified || sleep_jumped;
+                gate_open = !cfg.wait_for_input || woke_into_lock;
+                gate_armed = false;
+                gate_opened_at = if gate_open { Some(Instant::now()) } else { None };
+                prev_hid_idle = 0.0;
+                baseline_kd_ts = if gate_open { current_keydown_ts() } else { None };
+                let ki = unsafe { ufaceid_la_seconds_since_last_keydown() };
+                wake_triggered_by_keydown = woke_into_lock && ki.is_finite() && ki < 1.5;
+                display_was_asleep = false;
                 logged_gate_wait = false;
                 logged_display_asleep = false;
                 failures = 0;
                 last_preflight_code = 0;
-                next_attempt_at = Instant::now() + Duration::from_millis(cfg.settle_ms);
+                let initial_settle = if woke_into_lock {
+                    250
+                } else {
+                    cfg.settle_ms
+                };
+                next_attempt_at = Instant::now() + Duration::from_millis(initial_settle);
                 eprintln!(
-                    "ufaceid-lockagent: lock screen detected (wait_for_input={}, settle={}ms)",
-                    cfg.wait_for_input, cfg.settle_ms
+                    "ufaceid-lockagent: lock screen detected (wait_for_input={}, wake_passthrough={}, settle={}ms)",
+                    cfg.wait_for_input, woke_into_lock, initial_settle
                 );
             }
 
             // Do not activate camera while display is asleep!
             if unsafe { ufaceid_la_is_display_asleep() } {
+                display_was_asleep = true;
+                // Keep baseline_kd_ts synced to pre-wake keys (e.g. Esc that slept the display)
+                // without overwriting it if a fresh wake keypress just landed.
+                let ki = unsafe { ufaceid_la_seconds_since_last_keydown() };
+                if ki.is_finite() && ki > 1.5 {
+                    baseline_kd_ts = Some(now_s() - ki);
+                }
                 if !logged_display_asleep {
                     eprintln!("ufaceid-lockagent: display is asleep; waiting for wake");
                     logged_display_asleep = true;
                 }
-                thread::sleep(Duration::from_millis(400));
+                thread::sleep(Duration::from_millis(50));
                 continue;
             }
-            logged_display_asleep = false;
 
-            // One-shot post-injection guard: never loop stale passwords into loginwindow.
-            if let Some(t_inj) = injected_at {
-                if !needs_password_update && t_inj.elapsed() >= Duration::from_millis(2200) {
-                    needs_password_update = true;
+            // Lid open / display wake / system wake / screensaver stop immediately opens the gate
+            // without requiring a touchpad or mouse move!
+            let woke_from_sleep = display_was_asleep || wake_notified || sleep_jumped;
+            if woke_from_sleep {
+                // A fresh Esc/sleep->wake cycle clears the password box, so allow an immediate
+                // retry (capped at `max_injection_retries` so a bad escrow never spams loginwindow).
+                // Ignore any stale wake notification arriving < 600ms after injection unless display
+                // actually slept (`display_was_asleep`).
+                let mut retried_after_injection = false;
+                if let Some(t_inj) = injected_at {
+                    let real_post_inject_wake = display_was_asleep
+                        || t_inj.elapsed() >= Duration::from_millis(600);
+                    if real_post_inject_wake
+                        && injection_attempts_this_lock < max_injection_retries
+                    {
+                        injected_at = None;
+                        logged_injection_failure = false;
+                        retried_after_injection = true;
+                    }
+                }
+                display_was_asleep = false;
+                logged_display_asleep = false;
+                let ki = unsafe { ufaceid_la_seconds_since_last_keydown() };
+                wake_triggered_by_keydown = ki.is_finite() && ki < 1.5;
+                if baseline_kd_ts.is_none() {
+                    baseline_kd_ts = current_keydown_ts();
+                }
+                let was_closed = !gate_open;
+                gate_open = true;
+                gate_armed = false;
+                gate_opened_at = Some(Instant::now());
+                if failures >= cfg.max_failures && !needs_password_update {
+                    failures = 0;
+                }
+                next_attempt_at = Instant::now();
+                if was_closed || retried_after_injection {
                     eprintln!(
-                        "ufaceid-lockagent: screen remained locked after injection; escrowed password appears stale, will prompt after unlock"
+                        "ufaceid-lockagent: wake/lid-open detected (retry={}, key_wake={wake_triggered_by_keydown}) -> starting isolated sensor immediately",
+                        retried_after_injection
                     );
                 }
-                thread::sleep(Duration::from_millis(400));
+            }
+
+            // Post-injection guard: wait 2.0s for loginwindow to accept the injected password.
+            // If it remains locked (e.g. a stray user keystroke interleaved during injection),
+            // automatically retry with full field clear up to `max_injection_retries` (default 5)
+            // before pausing and flagging a password-update prompt after manual unlock.
+            if let Some(t_inj) = injected_at {
+                if t_inj.elapsed() >= Duration::from_millis(2000) {
+                    if injection_attempts_this_lock < max_injection_retries {
+                        eprintln!(
+                            "ufaceid-lockagent: screen remained locked after injection #{injection_attempts_this_lock}/{max_injection_retries} -> retrying cleanly"
+                        );
+                        injected_at = None;
+                        logged_injection_failure = false;
+                        force_clear_existing = true;
+                        next_attempt_at = Instant::now() + Duration::from_millis(300);
+                    } else if !logged_injection_failure {
+                        logged_injection_failure = true;
+                        needs_password_update = true;
+                        eprintln!(
+                            "ufaceid-lockagent: screen remained locked after {injection_attempts_this_lock} injections; pausing retries and will prompt after unlock"
+                        );
+                    }
+                }
+                thread::sleep(Duration::from_millis(50));
                 continue;
             }
 
             if failures >= cfg.max_failures {
-                thread::sleep(Duration::from_millis(500));
+                thread::sleep(Duration::from_millis(200));
                 continue;
             }
 
             let now = Instant::now();
             let elapsed_locked = locked_at.map(|t| now.duration_since(t)).unwrap_or_default();
 
-            // Post-lock gate (ON by default): waits for user HID nudge after manual lock.
+            // Post-lock gate (ON by default): waits for a genuine NEW HID nudge after manual Ctrl+Cmd+Q lock.
             if !gate_open {
-                if elapsed_locked >= Duration::from_millis(cfg.settle_ms) {
+                if elapsed_locked >= Duration::from_millis(cfg.settle_ms) && now >= next_attempt_at
+                {
                     let hid_idle = unsafe { ufaceid_la_seconds_since_last_hid_input() };
-                    if !logged_gate_wait {
-                        eprintln!(
-                            "ufaceid-lockagent: waiting for unlock intent (move mouse, click, or tap Shift; hid_idle={hid_idle:.2}s)"
-                        );
-                        logged_gate_wait = true;
+                    if !gate_armed {
+                        // Wait until input has settled briefly (e.g. fingers off Ctrl+Cmd+Q or
+                        // user finished typing) before arming drop detection.
+                        if hid_idle.is_finite() && hid_idle >= 0.25 {
+                            gate_armed = true;
+                            prev_hid_idle = hid_idle;
+                            baseline_kd_ts = current_keydown_ts();
+                            wake_triggered_by_keydown = false;
+                            if !logged_gate_wait {
+                                eprintln!(
+                                    "ufaceid-lockagent: waiting for unlock intent (move mouse, click, tap Shift/key, or open lid; hid_idle={hid_idle:.2}s)"
+                                );
+                                logged_gate_wait = true;
+                            }
+                        }
+                        thread::sleep(Duration::from_millis(30));
+                        continue;
                     }
-                    if hid_idle.is_finite() && hid_idle < 0.65 {
+
+                    if hid_idle.is_finite() && (hid_idle + 0.05 < prev_hid_idle) {
                         gate_open = true;
+                        gate_armed = false;
+                        gate_opened_at = Some(Instant::now());
+                        next_attempt_at = Instant::now();
                         eprintln!(
-                            "ufaceid-lockagent: unlock intent detected (hid_idle={hid_idle:.2}s) -> starting isolated sensor"
+                            "ufaceid-lockagent: unlock intent detected (hid_idle={hid_idle:.2}s, prev={prev_hid_idle:.2}s) -> starting isolated sensor"
                         );
+                        // Fall straight through to preflight + sensor spawn with zero extra sleep!
+                    } else {
+                        if hid_idle.is_finite() {
+                            prev_hid_idle = hid_idle;
+                        }
+                        thread::sleep(Duration::from_millis(30));
+                        continue;
                     }
+                } else {
+                    thread::sleep(Duration::from_millis(30));
+                    continue;
                 }
-                thread::sleep(Duration::from_millis(100));
-                continue;
             }
 
             if now < next_attempt_at {
-                thread::sleep(Duration::from_millis(100));
+                thread::sleep(Duration::from_millis(30));
                 continue;
             }
 
@@ -428,13 +583,6 @@ mod macos_agent {
                     warned_ax = true;
                 }
                 thread::sleep(Duration::from_millis(1000));
-                continue;
-            }
-
-            // Skip scan if user is actively typing their password manually.
-            let key_idle = unsafe { ufaceid_la_seconds_since_last_keydown() };
-            if key_idle.is_finite() && key_idle < 0.8 && elapsed_locked > Duration::from_secs(2) {
-                thread::sleep(Duration::from_millis(250));
                 continue;
             }
 
@@ -448,13 +596,13 @@ mod macos_agent {
                     );
                     last_preflight_code = preflight;
                 }
-                thread::sleep(Duration::from_millis(250));
+                thread::sleep(Duration::from_millis(40));
                 continue;
             }
             last_preflight_code = 0;
 
             eprintln!("ufaceid-lockagent: preflight ok -> spawning Seatbelt-confined ufaceid-sensor");
-            let scan_started = Instant::now();
+            let scan_started_s = now_s();
             let (model_tag, samples) =
                 match capture_via_isolated_sensor(&cfg.sensor_bin, cfg.quorum, &cfg.liveness) {
                     Ok(res) => res,
@@ -465,17 +613,6 @@ mod macos_agent {
                     }
                 };
 
-            // Abort before touching daemon escrow if user started typing during sensor capture.
-            let scan_window_secs = scan_started.elapsed().as_secs_f64() + 0.15;
-            let key_idle = unsafe { ufaceid_la_seconds_since_last_keydown() };
-            if key_idle.is_finite() && key_idle < scan_window_secs {
-                eprintln!(
-                    "ufaceid-lockagent: user typed during scan (key_idle={key_idle:.2}s < {scan_window_secs:.2}s) -> aborting before UNLOCK_SUBMIT"
-                );
-                next_attempt_at = Instant::now() + Duration::from_secs(2);
-                continue;
-            }
-
             match submit_unlock_samples(
                 &cfg.socket,
                 &cfg.user,
@@ -484,22 +621,80 @@ mod macos_agent {
                 Duration::from_secs(6),
             ) {
                 UnlockVerdict::Allow(secret_utf8) => {
-                    let total_window_secs = scan_started.elapsed().as_secs_f64() + 0.15;
-                    let key_idle = unsafe { ufaceid_la_seconds_since_last_keydown() };
-                    if key_idle.is_finite() && key_idle < total_window_secs {
-                        drop(secret_utf8);
-                        eprintln!("ufaceid-lockagent: user typed before injection -> aborting cleanly");
-                        next_attempt_at = Instant::now() + Duration::from_secs(2);
-                        continue;
+                    // Ensure at least one 0.5s WindowServer timestamp bucket has elapsed since
+                    // gate open so `kCGEventKeyDown` reflects any key pressed to trigger unlock.
+                    if let Some(opened_at) = gate_opened_at {
+                        let min_publish = Duration::from_millis(550);
+                        if let Some(rem) = min_publish.checked_sub(opened_at.elapsed()) {
+                            thread::sleep(rem);
+                        }
                     }
 
-                    let ok = inject_secret(&secret_utf8);
+                    let mut kd_before_inject = current_keydown_ts();
+                    let typed_during_scan = kd_before_inject
+                        .map(|ts| ts > scan_started_s + 0.15)
+                        .unwrap_or(false);
+
+                    // If the user typed keys during the scan (e.g. random keys `advgdtfewt` or
+                    // continuous typing), wait for a genuine 450ms typing pause (up to 2.5s) so
+                    // field clear + password injection never interleaves with live keystrokes.
+                    if typed_during_scan {
+                        let wait_deadline = Instant::now() + Duration::from_millis(2500);
+                        let mut paused = false;
+                        while Instant::now() < wait_deadline {
+                            if !unsafe { ufaceid_la_is_session_locked() } {
+                                break;
+                            }
+                            let hid_idle = unsafe { ufaceid_la_seconds_since_last_hid_input() };
+                            if hid_idle.is_finite() && hid_idle >= 0.45 {
+                                paused = true;
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(30));
+                        }
+                        if !unsafe { ufaceid_la_is_session_locked() } {
+                            drop(secret_utf8);
+                            continue;
+                        }
+                        if !paused {
+                            drop(secret_utf8);
+                            force_clear_existing = true;
+                            eprintln!(
+                                "ufaceid-lockagent: user still actively typing -> deferring injection cleanly"
+                            );
+                            next_attempt_at = Instant::now() + Duration::from_millis(800);
+                            continue;
+                        }
+                        kd_before_inject = current_keydown_ts();
+                    }
+
+                    let keydown_since_baseline = match (kd_before_inject, baseline_kd_ts) {
+                        (Some(now_ts), Some(base_ts)) => now_ts > base_ts + 0.25,
+                        _ => false,
+                    };
+                    let clear_existing = wake_triggered_by_keydown
+                        || typed_during_scan
+                        || keydown_since_baseline
+                        || force_clear_existing;
+                    wake_triggered_by_keydown = false;
+
+                    let ok = inject_secret(&secret_utf8, clear_existing);
                     drop(secret_utf8);
+                    // Discard any wake notifications queued before/during sensor capture so they
+                    // cannot immediately trip a false retry right after this injection.
+                    let _ = unsafe { ufaceid_la_take_wake_event() };
                     if ok {
-                        eprintln!("ufaceid-lockagent: verified face -> unlocked loginwindow");
+                        force_clear_existing = false;
+                        injection_attempts_this_lock =
+                            injection_attempts_this_lock.saturating_add(1);
+                        logged_injection_failure = false;
+                        eprintln!(
+                            "ufaceid-lockagent: verified face -> unlocked loginwindow (attempt={injection_attempts_this_lock}/{max_injection_retries}, clear_existing={clear_existing})"
+                        );
                         injected_at = Some(Instant::now());
                     } else {
-                        next_attempt_at = Instant::now() + Duration::from_secs(2);
+                        force_clear_existing = true;
+                        next_attempt_at = Instant::now() + Duration::from_secs(1);
                     }
                 }
                 UnlockVerdict::Deny(reason) => {
@@ -573,7 +768,7 @@ mod macos_agent {
         }
     }
 
-    fn inject_secret(secret_utf8: &[u8]) -> bool {
+    fn inject_secret(secret_utf8: &[u8], clear_existing: bool) -> bool {
         let Ok(as_str) = std::str::from_utf8(secret_utf8) else {
             eprintln!("ufaceid-lockagent: malformed UTF-8 secret");
             return false;
@@ -582,7 +777,7 @@ mod macos_agent {
         if utf16.is_empty() {
             return false;
         }
-        let rc = unsafe { ufaceid_la_inject_utf16(utf16.as_ptr(), utf16.len()) };
+        let rc = unsafe { ufaceid_la_inject_utf16(utf16.as_ptr(), utf16.len(), clear_existing) };
         if rc != 0 {
             eprintln!("ufaceid-lockagent: injection aborted safely (code={rc})");
             return false;
