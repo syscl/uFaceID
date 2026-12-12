@@ -210,19 +210,17 @@ build_release() {
 
   prepare_ort_x64
 
-  local -a extra_env=()
+  local -a env_args=( "PATH=$build_path" "RUSTC=${toolchain_dir}/rustc" )
   if [ "$HOST_ARCH" = "x86_64" ]; then
-    extra_env+=( "ORT_LIB_PATH=${ORT_X64_DIR}" "ORT_PREFER_DYNAMIC_LINK=1" )
+    env_args+=( "ORT_LIB_PATH=${ORT_X64_DIR}" "ORT_PREFER_DYNAMIC_LINK=1" )
   fi
 
   echo "==> Building hardened uFaceID release binaries (${HOST_ARCH})..."
   if [ -n "${SUDO_USER:-}" ]; then
-    /usr/bin/sudo -u "$SUDO_USER" env PATH="$build_path" RUSTC="${toolchain_dir}/rustc" \
-      "${extra_env[@]}" \
+    /usr/bin/sudo -u "$SUDO_USER" env "${env_args[@]}" \
       "$cargo_bin" build --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --release
   else
-    env PATH="$build_path" RUSTC="${toolchain_dir}/rustc" \
-      "${extra_env[@]}" \
+    env "${env_args[@]}" \
       "$cargo_bin" build --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --release
   fi
 }
