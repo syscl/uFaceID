@@ -1,11 +1,11 @@
 fn main() {
-    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
-    let prefer_dynamic = std::env::var("ORT_PREFER_DYNAMIC_LINK")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false);
+    #[cfg(target_os = "macos")]
+    {
+        let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+        let prefer_dynamic = std::env::var("ORT_PREFER_DYNAMIC_LINK")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
 
-    if target_os == "macos" {
         println!("cargo:rerun-if-changed=src/macos_od.mm");
         println!("cargo:rerun-if-env-changed=ORT_PREFER_DYNAMIC_LINK");
         cc::Build::new()

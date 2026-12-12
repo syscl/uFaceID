@@ -18,6 +18,7 @@
 //!         4. Encrypted persistent lockout with exponential backoff
 //!         5. Minimum `Passive`/`Strict` liveness + AAD-bound template match inside `_ufaceid`
 
+#[cfg(target_os = "macos")]
 use std::collections::HashMap;
 use std::io::{self, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -26,20 +27,25 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(target_os = "macos")]
+use std::time::Instant;
 
 use ufaceid_ml::liveness::LivenessMode;
 use ufaceid_proto::{
-    PeerPolicy, Request, SensorSample, Verdict, current_euid, default_socket_path,
-    encode_unlock_ok, lookup_uid, peer_uid, read_bounded_line, read_sample_lines,
-    verify_peer_identity,
+    PeerPolicy, Request, Verdict, current_euid, default_socket_path, lookup_uid, peer_uid,
+    read_bounded_line,
 };
-use ufaceid_vault::{EscrowRecord, Vault};
+#[cfg(target_os = "macos")]
+use ufaceid_proto::{SensorSample, encode_unlock_ok, read_sample_lines, verify_peer_identity};
+#[cfg(target_os = "macos")]
+use ufaceid_vault::EscrowRecord;
+use ufaceid_vault::Vault;
 use ufaceidd::{
-    DEFAULT_QUORUM_FRAMES, RealAuthenticator, RealConfig, VaultAdjudicator,
-    check_password_drift_fail_closed, default_models_dir, os_password_last_set_secs,
-    verify_os_password,
+    DEFAULT_QUORUM_FRAMES, RealAuthenticator, RealConfig, VaultAdjudicator, default_models_dir,
 };
+#[cfg(target_os = "macos")]
+use ufaceidd::{check_password_drift_fail_closed, os_password_last_set_secs, verify_os_password};
 
 const MAX_CONCURRENT_CLIENTS: usize = 16;
 #[cfg(target_os = "macos")]
@@ -49,6 +55,7 @@ const ESCROW_UPDATE_WINDOW: Duration = Duration::from_secs(300);
 
 trait Authenticator: Send {
     fn verify(&mut self, user: &str, service: &str) -> Verdict;
+    #[cfg(target_os = "macos")]
     fn adjudicate_submitted(
         &mut self,
         _user: &str,
@@ -57,9 +64,11 @@ trait Authenticator: Send {
     ) -> Verdict {
         Verdict::Deny("unlock_submit_unsupported".into())
     }
+    #[cfg(target_os = "macos")]
     fn load_escrow_record(&self, _user: &str) -> Result<Option<EscrowRecord>, String> {
         Ok(None)
     }
+    #[cfg(target_os = "macos")]
     fn save_escrow_with_ts(
         &mut self,
         _user: &str,
@@ -93,10 +102,12 @@ impl Authenticator for RealAuthenticator {
         self.verify_user(user)
     }
 
+    #[cfg(target_os = "macos")]
     fn load_escrow_record(&self, user: &str) -> Result<Option<EscrowRecord>, String> {
         RealAuthenticator::load_escrow_record(self, user)
     }
 
+    #[cfg(target_os = "macos")]
     fn save_escrow_with_ts(
         &mut self,
         user: &str,
@@ -114,6 +125,7 @@ impl Authenticator for VaultAdjudicator {
         Verdict::Deny("macos_pam_disabled".to_owned())
     }
 
+    #[cfg(target_os = "macos")]
     fn adjudicate_submitted(
         &mut self,
         user: &str,
@@ -123,10 +135,12 @@ impl Authenticator for VaultAdjudicator {
         VaultAdjudicator::adjudicate_submitted(self, user, model_tag, samples)
     }
 
+    #[cfg(target_os = "macos")]
     fn load_escrow_record(&self, user: &str) -> Result<Option<EscrowRecord>, String> {
         VaultAdjudicator::load_escrow_record(self, user)
     }
 
+    #[cfg(target_os = "macos")]
     fn save_escrow_with_ts(
         &mut self,
         user: &str,
@@ -363,12 +377,14 @@ fn is_macos_session_locked() -> bool {
 }
 
 struct EscrowRateLimiter {
+    #[cfg(target_os = "macos")]
     attempts: HashMap<String, Vec<Instant>>,
 }
 
 impl EscrowRateLimiter {
     fn new() -> Self {
         Self {
+            #[cfg(target_os = "macos")]
             attempts: HashMap::new(),
         }
     }

@@ -1,0 +1,117 @@
+name: Lint, Syntax & Parse
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lint-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  shell-and-config:
+    name: Shell, Python & Plist Syntax/Lint
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Parse shell scripts with stock macOS /bin/bash (3.2)
+        run: |
+          /bin/bash --version
+          /bin/bash -n \
+            scripts/install-macos.sh \
+            scripts/install-linux.sh \
+            scripts/download-models.sh \
+            scripts/fetch-ort-macos-x64.sh
+
+      - name: Lint shell scripts with ShellCheck
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: |
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            brew install shellcheck
+          fi
+          shellcheck -S error scripts/*.sh
+
+      - name: Parse embedded Python in fetch-ort-macos-x64.sh
+        run: |
+          /usr/bin/python3 -c '
+          import ast, pathlib, re
+          text = pathlib.Path("scripts/fetch-ort-macos-x64.sh").read_text()
+          match = re.search(r"<<'\''PY'\''\n(.*?)\nPY\n", text, re.S)
+          assert match, "embedded Python block not found"
+          ast.parse(match.group(1), filename="fetch-ort-macos-x64.sh")
+          '
+
+      - name: Validate macOS plist files
+        run: |
+          /usr/bin/plutil -lint \
+            crates/macos-lockagent/Info.plist \
+            crates/ufaceid-sensor/Info.plist \
+            crates/ufaceid-sensor/entitlements.plist
+
+  rust-lint:
+    name: Rust & C++ Parse/Lint (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux native build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libpam0g-dev libclang-dev libssl-dev pkg-config
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Parse Cargo workspace & verify Cargo.lock
+        run: cargo metadata --locked --no-deps --format-version 1 > /dev/null
+
+      - name: Check formatting (advisory)
+        if: runner.os == 'Linux'
+        continue-on-error: true
+        run: cargo fmt --all -- --check
+
+      - name: Parse & type-check Rust + C++/ObjC++ (macOS)
+        if: runner.os == 'macOS'
+        env:
+          RUSTFLAGS: -D warnings
+        run: cargo check --locked --workspace --all-targets
+
+      - name: Parse & type-check Rust (Linux)
+        if: runner.os == 'Linux'
+        env:
+          RUSTFLAGS: -D warnings
+        run: |
+          cargo check --locked --all-targets \
+            -p ufaceid-proto -p ufaceid-camera -p ufaceid-ml \
+            -p ufaceid-vault -p ufaceidd -p pam-ufaceid
+
+      - name: Clippy correctness lint (macOS)
+        if: runner.os == 'macOS'
+        run: cargo clippy --locked --workspace --all-targets -- -D clippy::correctness
+
+      - name: Clippy correctness lint (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          cargo clippy --locked --all-targets \
+            -p ufaceid-proto -p ufaceid-camera -p ufaceid-ml \
+            -p ufaceid-vault -p ufaceidd -p pam-ufaceid \
+            -- -D clippy::correctness

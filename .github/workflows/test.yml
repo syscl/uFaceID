@@ -1,0 +1,198 @@
+name: Functional Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust-tests:
+    name: Unit & Daemon E2E Tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux native build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libpam0g-dev libclang-dev libssl-dev pkg-config
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run Rust unit tests (macOS, headless)
+        if: runner.os == 'macOS'
+        run: |
+          cargo test --locked --workspace -- \
+            --skip discovery_selects_physical_camera_and_rejects_continuity
+
+      - name: Run Rust unit tests (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          cargo test --locked \
+            -p ufaceid-proto -p ufaceid-camera -p ufaceid-ml \
+            -p ufaceid-vault -p ufaceidd -p pam-ufaceid
+
+      - name: Build CLI & daemon binaries
+        run: cargo build --locked --bin ufaceidd --bin ufaceid
+
+      - name: End-to-end daemon <-> CLI Unix socket smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          daemon_pid=""
+          cleanup() {
+            if [ -n "$daemon_pid" ]; then
+              kill "$daemon_pid" 2>/dev/null || true
+              wait "$daemon_pid" 2>/dev/null || true
+            fi
+            rm -rf "$tmp"
+          }
+          trap cleanup EXIT
+
+          wait_sock() {
+            local sock="$1"
+            for _ in $(seq 1 50); do
+              [ -S "$sock" ] && return 0
+              sleep 0.1
+            done
+            echo "error: daemon socket did not appear at $sock" >&2
+            return 1
+          }
+
+          # 1) Mock allow mode: ping + verify must succeed.
+          ./target/debug/ufaceidd --mode allow --socket "$tmp/allow.sock" &
+          daemon_pid=$!
+          wait_sock "$tmp/allow.sock"
+          out="$(./target/debug/ufaceid --socket "$tmp/allow.sock" ping)"
+          grep -q "PONG" <<< "$out"
+          out="$(./target/debug/ufaceid --socket "$tmp/allow.sock" verify "${USER:-runner}" ci)"
+          grep -q "ALLOW" <<< "$out"
+          kill "$daemon_pid" && wait "$daemon_pid" || true
+          daemon_pid=""
+
+          # 2) Mock deny mode: verify must fail with mock_denied.
+          ./target/debug/ufaceidd --mode deny --socket "$tmp/deny.sock" &
+          daemon_pid=$!
+          wait_sock "$tmp/deny.sock"
+          if out="$(./target/debug/ufaceid --socket "$tmp/deny.sock" verify "${USER:-runner}" ci 2>&1)"; then
+            echo "error: expected deny verdict, got: $out" >&2
+            exit 1
+          fi
+          grep -q "mock_denied" <<< "$out"
+          kill "$daemon_pid" && wait "$daemon_pid" || true
+          daemon_pid=""
+
+          # 3) Vault mode: ping succeeds, PAM VERIFY is refused fail-closed (macos_pam_disabled).
+          ./target/debug/ufaceidd --mode vault --socket "$tmp/vault.sock" --vault-dir "$tmp/vault" &
+          daemon_pid=$!
+          wait_sock "$tmp/vault.sock"
+          out="$(./target/debug/ufaceid --socket "$tmp/vault.sock" ping)"
+          grep -q "PONG" <<< "$out"
+          if out="$(./target/debug/ufaceid --socket "$tmp/vault.sock" verify "${USER:-runner}" sudo 2>&1)"; then
+            echo "error: vault mode must refuse PAM VERIFY, got: $out" >&2
+            exit 1
+          fi
+          grep -q "macos_pam_disabled" <<< "$out"
+
+      - name: Verify embedded Info.plist in macOS binaries
+        if: runner.os == 'macOS'
+        run: |
+          cargo build --locked --bin ufaceid-lockagent --bin ufaceid-sensor
+          for bin in target/debug/ufaceid-lockagent target/debug/ufaceid-sensor; do
+            plist="$(/usr/bin/otool -P "$bin")"
+            /usr/bin/grep -q "NSCameraUseContinuityCameraDeviceType" <<< "$plist"
+          done
+
+  installer-smoke:
+    name: Installer Script Functional Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Test install-macos.sh under stock /bin/bash (3.2)
+        if: runner.os == 'macOS'
+        run: |
+          /bin/bash -euo pipefail -c '
+            if /bin/bash scripts/install-macos.sh help >/dev/null 2>&1; then
+              echo "error: expected help to exit 2" >&2
+              exit 1
+            fi
+            /bin/bash scripts/install-macos.sh status >/dev/null
+
+            eval "$(/usr/bin/sed -n "/^build_release()/,/^}/p" scripts/install-macos.sh)"
+            prepare_ort_x64() { :; }
+            ROOT_DIR="$PWD"
+            ORT_X64_DIR="/tmp/ort-x64-test"
+            CARGO="/usr/local/bin/cargo"
+            env() { echo "ENV:$*"; }
+            /usr/bin/sudo() { echo "SUDO:$*"; }
+
+            for arch in arm64 x86_64; do
+              for sudo_u in "" "ciuser"; do
+                HOST_ARCH="$arch"
+                SUDO_USER="$sudo_u"
+                out="$(build_release)"
+                /usr/bin/grep -q "PATH=/usr/local/bin:" <<< "$out"
+                if [ -n "$sudo_u" ]; then
+                  /usr/bin/grep -q "SUDO:-u ciuser env" <<< "$out"
+                else
+                  /usr/bin/grep -q "ENV:PATH=/usr/local/bin:" <<< "$out"
+                fi
+                if [ "$arch" = "x86_64" ]; then
+                  /usr/bin/grep -q "ORT_PREFER_DYNAMIC_LINK=1" <<< "$out"
+                fi
+              done
+            done
+          '
+
+      - name: Test install-linux.sh under bash
+        if: runner.os == 'Linux'
+        run: |
+          bash -euo pipefail -c '
+            if bash scripts/install-linux.sh help >/dev/null 2>&1; then
+              echo "error: expected help to exit 2" >&2
+              exit 1
+            fi
+            bash scripts/install-linux.sh status >/dev/null
+
+            eval "$(sed -n "/^build_release()/,/^}/p" scripts/install-linux.sh)"
+            ROOT_DIR="$PWD"
+            CARGO="/usr/local/bin/cargo"
+            env() { echo "ENV:$*"; }
+            sudo() { echo "SUDO:$*"; }
+
+            for feat in "" "openvino"; do
+              for sudo_u in "" "ciuser"; do
+                FEATURES="$feat"
+                SUDO_USER="$sudo_u"
+                out="$(build_release)"
+                grep -q "pam-ufaceid" <<< "$out"
+                if [ -n "$feat" ]; then
+                  grep -q "ufaceid-ml/openvino" <<< "$out"
+                fi
+              done
+            done
+          '
