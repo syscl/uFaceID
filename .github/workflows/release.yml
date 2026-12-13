@@ -1,0 +1,305 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Optional CalVer tag (e.g. v26.12.0). Leave empty to auto-increment vYY.M.MICRO.'
+        required: false
+        default: ''
+      draft:
+        description: 'Create as Draft Release (lets you edit notes before publishing)'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Resolve & Validate CalVer Tag
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      commit_sha: ${{ steps.tag.outputs.commit_sha }}
+      is_draft: ${{ steps.tag.outputs.is_draft }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Validate or compute vYY.M.MICRO tag
+        id: tag
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_DRAFT: ${{ inputs.draft }}
+        run: |
+          set -euo pipefail
+          calver_re='^v[0-9]{2}\.(1[0-2]|[1-9])\.(0|[1-9][0-9]*)$'
+          commit_sha="$(git rev-parse HEAD)"
+
+          if [ "${GITHUB_EVENT_NAME}" = "push" ]; then
+            tag="${GITHUB_REF_NAME}"
+            if [[ ! "$tag" =~ $calver_re ]]; then
+              echo "error: tag '$tag' must follow CalVer vYY.M.MICRO (e.g. v26.12.0)" >&2
+              exit 1
+            fi
+            is_draft="false"
+          else
+            if [ -n "$INPUT_TAG" ]; then
+              tag="$INPUT_TAG"
+              if [[ ! "$tag" =~ $calver_re ]]; then
+                echo "error: input tag '$tag' must follow CalVer vYY.M.MICRO (e.g. v26.12.0)" >&2
+                exit 1
+              fi
+              if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+                echo "error: tag '$tag' already exists" >&2
+                exit 1
+              fi
+            else
+              yy="$(date -u +%y)"
+              m="$(date -u +%-m)"
+              prefix="v${yy}.${m}."
+              max_micro=-1
+              while IFS= read -r existing; do
+                [ -z "$existing" ] && continue
+                micro="${existing#${prefix}}"
+                if [[ "$micro" =~ ^(0|[1-9][0-9]*)$ ]] && [ "$micro" -gt "$max_micro" ]; then
+                  max_micro="$micro"
+                fi
+              done < <(git tag -l "${prefix}*")
+              tag="${prefix}$((max_micro + 1))"
+            fi
+
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -a "$tag" -m "Release $tag" "$commit_sha"
+            git push origin "refs/tags/$tag"
+            is_draft="${INPUT_DRAFT:-false}"
+          fi
+
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "commit_sha=${commit_sha}" >> "$GITHUB_OUTPUT"
+          echo "is_draft=${is_draft}" >> "$GITHUB_OUTPUT"
+          echo "Preparing release ${tag} at ${commit_sha} (draft=${is_draft})"
+
+  build-macos:
+    name: Build macOS (${{ matrix.arch }})
+    needs: prepare
+    runs-on: macos-latest
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: arm64
+            target: aarch64-apple-darwin
+          - arch: x86_64
+            target: x86_64-apple-darwin
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.commit_sha }}
+
+      - name: Install Rust toolchain (${{ matrix.target }})
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-macos-${{ matrix.arch }}
+
+      - name: Fetch verified Microsoft ONNX Runtime (osx-x64)
+        if: matrix.arch == 'x86_64'
+        run: bash scripts/fetch-ort-macos-x64.sh target/ort-x86_64
+
+      - name: Run unit tests (arm64 native)
+        if: matrix.arch == 'arm64'
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '13.0'
+        run: |
+          cargo test --locked --workspace -- \
+            --skip discovery_selects_physical_camera_and_rejects_continuity
+
+      - name: Build release binaries (${{ matrix.arch }})
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '13.0'
+        run: |
+          if [ "${{ matrix.arch }}" = "x86_64" ]; then
+            ORT_LIB_PATH="$PWD/target/ort-x86_64" ORT_PREFER_DYNAMIC_LINK=1 \
+              cargo build --locked --workspace --release --target "${{ matrix.target }}"
+          else
+            cargo build --locked --workspace --release --target "${{ matrix.target }}"
+          fi
+
+      - name: Verify Mach-O arch & embedded Info.plist
+        run: |
+          bin_dir="target/${{ matrix.target }}/release"
+          for name in ufaceid ufaceidd ufaceid-lockagent ufaceid-sensor; do
+            archs="$(/usr/bin/lipo -archs "${bin_dir}/${name}")"
+            echo "${name}: ${archs}"
+            [ "$archs" = "${{ matrix.arch }}" ]
+          done
+          for name in ufaceid-lockagent ufaceid-sensor; do
+            plist="$(/usr/bin/otool -P "${bin_dir}/${name}")"
+            /usr/bin/grep -q "NSCameraUseContinuityCameraDeviceType" <<< "$plist"
+          done
+
+      - name: Package macOS release archive
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          pkg="ufaceid-${TAG}-macos-${{ matrix.arch }}"
+          stage="dist/${pkg}"
+          bin_dir="target/${{ matrix.target }}/release"
+          mkdir -p "${stage}/bin"
+
+          /usr/bin/install -m 0755 \
+            "${bin_dir}/ufaceid" \
+            "${bin_dir}/ufaceidd" \
+            "${bin_dir}/ufaceid-lockagent" \
+            "${bin_dir}/ufaceid-sensor" \
+            "${stage}/bin/"
+
+          if [ "${{ matrix.arch }}" = "x86_64" ]; then
+            /usr/bin/install -m 0755 target/ort-x86_64/libonnxruntime.1.23.2.dylib "${stage}/bin/"
+          fi
+
+          /usr/bin/install -m 0644 crates/ufaceid-sensor/entitlements.plist "${stage}/entitlements.plist"
+          /usr/bin/install -m 0755 scripts/download-models.sh "${stage}/download-models.sh"
+          /usr/bin/install -m 0644 LICENSE NOTICE "${stage}/"
+
+          /usr/bin/tar -C dist -czf "dist/${pkg}.tar.gz" "${pkg}"
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-${{ matrix.arch }}
+          path: dist/ufaceid-*-macos-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+
+  build-linux:
+    name: Build Linux (x86_64)
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.commit_sha }}
+
+      - name: Install Linux native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libpam0g-dev libclang-dev libssl-dev pkg-config
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-linux-x86_64
+
+      - name: Run Linux unit tests
+        run: |
+          cargo test --locked \
+            -p ufaceid-proto -p ufaceid-camera -p ufaceid-ml \
+            -p ufaceid-vault -p ufaceidd -p pam-ufaceid
+
+      - name: Build Linux release binaries
+        run: |
+          cargo build --locked --release \
+            -p ufaceid-proto -p ufaceid-camera -p ufaceid-ml \
+            -p ufaceid-vault -p ufaceidd -p pam-ufaceid
+
+      - name: Package Linux release archive
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          pkg="ufaceid-${TAG}-linux-x86_64"
+          stage="dist/${pkg}"
+          mkdir -p "${stage}/bin" "${stage}/lib"
+
+          install -m 0755 target/release/ufaceid target/release/ufaceidd "${stage}/bin/"
+          install -m 0755 target/release/libpam_ufaceid.so "${stage}/lib/pam_ufaceid.so"
+          install -m 0755 scripts/download-models.sh "${stage}/download-models.sh"
+          install -m 0644 LICENSE NOTICE "${stage}/"
+
+          tar -C dist -czf "dist/${pkg}.tar.gz" "${pkg}"
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-x86_64
+          path: dist/ufaceid-*-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Attest & Publish GitHub Release
+    needs: [prepare, build-macos, build-linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.commit_sha }}
+
+      - name: Download release archives
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Prepare version-pinned installers & SHA256SUMS
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          for script in install.sh install-macos.sh; do
+            sed "s/^DEFAULT_RELEASE_TAG=\"\"$/DEFAULT_RELEASE_TAG=\"${TAG}\"/" \
+              "scripts/${script}" > "release-assets/${script}"
+            chmod 0755 "release-assets/${script}"
+            grep -Fq "DEFAULT_RELEASE_TAG=\"${TAG}\"" "release-assets/${script}"
+          done
+
+          (
+            cd release-assets
+            sha256sum ufaceid-*.tar.gz install-macos.sh install.sh > SHA256SUMS
+          )
+          cat release-assets/SHA256SUMS
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            release-assets/ufaceid-*.tar.gz
+            release-assets/install-macos.sh
+            release-assets/install.sh
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          IS_DRAFT: ${{ needs.prepare.outputs.is_draft }}
+        run: |
+          flags=(--title "uFaceID ${TAG}" --generate-notes)
+          if [ "${IS_DRAFT}" = "true" ]; then
+            flags+=(--draft)
+          else
+            flags+=(--latest)
+          fi
+          gh release create "${TAG}" release-assets/* "${flags[@]}"

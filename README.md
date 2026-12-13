@@ -1,46 +1,27 @@
 # uFaceID
 
-**Rootless, privilege-separated 1080p Face ID for macOS and Linux GNOME, engineered in Rust + C++.**
+**Fast, private Face ID for macOS and Linux GNOME in Rust + C++.**
 
-No runtime `root` daemon. No private macOS SkyLight UI hacks. No Apple Vision or vendor-locked ML formats. No Touch ID or Apple Watch breakage. No Xcode or paid $99/year Apple Developer certificate required. No Python or OpenCV bloat.
-
-`uFaceID` is built around a generic, platform-agnostic **Rust + C++** biometrics engine powered by **ONNX Runtime (`ort`)**, decoupled cleanly from OS-specific layers. Rather than tying recognition, landmarks, or anti-spoofing to Apple's proprietary ML stack, the exact same SHA-256-verified neural pipeline runs across **macOS (Apple Silicon `arm64` & Intel `x86_64`)** and **Linux GNOME** behind thin native system adapters, treating camera capture, neural inference, and credential storage as isolated trust domains.
+100% local 1080p face recognition with anti-spoofing, no root daemon, and no Lock Screen hacks. Works alongside Touch ID, Apple Watch, and Linux PAM on Apple Silicon, Intel Macs, and Linux.
 
 ---
 
 ## Quick Start: macOS
 
-Requires Rust (`cargo`) and Xcode Command Line Tools (`xcode-select --install`).
+```bash
+curl -fsSL https://github.com/syscl/uFaceID/releases/latest/download/install.sh | sh
+```
 
-*(On Apple Silicon, `uFaceID` accelerates via CoreML/ANE automatically. On Intel `x86_64` Macs, `scripts/install-macos.sh` automatically fetches and SHA-256-verifies  signed `osx-x64` ONNX Runtime `1.23.2` and runs on multi-threaded AVX2/FMA CPU EP by default — set `UFACEID_MACOS_COREML=1` to opt into CoreML on discrete GPUs.)*
+<details>
+<summary>Build from source</summary>
 
 ```bash
 git clone https://github.com/syscl/uFaceID.git
 cd uFaceID
-
-# 1. Build, create _ufaceid user & local Hardened Runtime cert, verify SHA-256 models, start services:
-sudo bash scripts/install-macos.sh install
-
-# 2. One-time 1080p multi-pose enrollment (gently vary center/left/right/up/down):
-sudo bash scripts/install-macos.sh enroll
-
-# Optional: merge a second appearance (e.g. with glasses on/off):
-# sudo bash scripts/install-macos.sh add-appearance
-
-# 3. Save your macOS login password into the isolated _ufaceid vault (verified via OpenDirectory):
-sudo bash scripts/install-macos.sh set-password
+sudo bash scripts/install-macos.sh setup
 ```
 
-Grant **Camera** when prompted on your desktop and enable `/usr/local/libexec/ufaceid/ufaceid-lockagent` once in **System Settings > Privacy & Security > Accessibility**, then verify:
-
-```bash
-sudo bash scripts/install-macos.sh status
-```
-
-**Using it:**
-* Press **`Ctrl + Cmd + Q`** to lock. By default (`--wait-for-input`), your Mac stays locked with the camera off so locking while seated does not unlock right back.
-* Wait ~1 second and **move the mouse, click, or tap `Shift`** while looking at the camera to unlock (pass `WAIT_FOR_INPUT=0 sudo bash scripts/install-macos.sh install` if you prefer immediate unlock after every lock).
-* Uninstall anytime: `sudo bash scripts/install-macos.sh uninstall` (append `--purge-vault` to delete `/var/lib/ufaceid`).
+</details>
 
 ---
 

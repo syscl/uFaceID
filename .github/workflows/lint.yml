@@ -20,8 +20,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Parse shell scripts with stock macOS /bin/bash (3.2)
+      - name: Parse shell scripts with stock macOS /bin/sh & /bin/bash (3.2)
         run: |
+          /bin/sh -n scripts/install.sh
           /bin/bash --version
           /bin/bash -n \
             scripts/install-macos.sh \

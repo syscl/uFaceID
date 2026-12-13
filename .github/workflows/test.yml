@@ -142,6 +142,10 @@ jobs:
             fi
             /bin/bash scripts/install-macos.sh status >/dev/null
 
+            eval "$(/usr/bin/sed -n "/^xml_escape()/,/^}/p" scripts/install-macos.sh)"
+            esc="$(xml_escape "a & b < \"c\" '\''d'\'' > e")"
+            [ "$esc" = "a &amp; b &lt; &quot;c&quot; &apos;d&apos; &gt; e" ]
+
             eval "$(/usr/bin/sed -n "/^build_release()/,/^}/p" scripts/install-macos.sh)"
             prepare_ort_x64() { :; }
             ROOT_DIR="$PWD"
