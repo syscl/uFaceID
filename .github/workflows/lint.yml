@@ -18,7 +18,7 @@ jobs:
     name: Shell, Python & Plist Syntax/Lint
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Parse shell scripts with stock macOS /bin/sh & /bin/bash (3.2)
         run: |
@@ -65,7 +65,7 @@ jobs:
       matrix:
         os: [macos-latest, ubuntu-latest]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Linux native build dependencies
         if: runner.os == 'Linux'
