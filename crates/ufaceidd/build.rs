@@ -22,13 +22,8 @@ fn main() {
         if target_arch == "x86_64" || prefer_dynamic {
             // Pin root-owned `/usr/local/libexec/ufaceid` FIRST (on Intel Macs with Homebrew,
             // `/usr/local/bin` can be user-writable, so `@executable_path` must come second).
-            for bin in ["ufaceid", "ufaceidd"] {
-                println!("cargo:rustc-link-arg-bin={bin}=-Wl,-rpath,/usr/local/libexec/ufaceid");
-                println!("cargo:rustc-link-arg-bin={bin}=-Wl,-rpath,@executable_path");
-            }
-            println!("cargo:rustc-link-arg-tests=-Wl,-rpath,/usr/local/libexec/ufaceid");
-            println!("cargo:rustc-link-arg-tests=-Wl,-rpath,@executable_path");
-            println!("cargo:rustc-link-arg-tests=-Wl,-rpath,@executable_path/..");
+            println!("cargo:rustc-link-arg=-Wl,-rpath,/usr/local/libexec/ufaceid");
+            println!("cargo:rustc-link-arg=-Wl,-rpath,@executable_path");
         }
     }
 }
