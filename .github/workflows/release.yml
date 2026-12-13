@@ -34,7 +34,7 @@ jobs:
       commit_sha: ${{ steps.tag.outputs.commit_sha }}
       is_draft: ${{ steps.tag.outputs.is_draft }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -106,7 +106,7 @@ jobs:
           - arch: x86_64
             target: x86_64-apple-darwin
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.prepare.outputs.commit_sha }}
 
@@ -183,7 +183,7 @@ jobs:
           /usr/bin/tar -C dist -czf "dist/${pkg}.tar.gz" "${pkg}"
 
       - name: Upload macOS artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-macos-${{ matrix.arch }}
           path: dist/ufaceid-*-macos-${{ matrix.arch }}.tar.gz
@@ -194,7 +194,7 @@ jobs:
     needs: prepare
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.prepare.outputs.commit_sha }}
 
@@ -240,7 +240,7 @@ jobs:
           tar -C dist -czf "dist/${pkg}.tar.gz" "${pkg}"
 
       - name: Upload Linux artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-linux-x86_64
           path: dist/ufaceid-*-linux-x86_64.tar.gz
@@ -255,12 +255,12 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.prepare.outputs.commit_sha }}
 
       - name: Download release archives
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: release-assets
           merge-multiple: true
@@ -283,7 +283,7 @@ jobs:
           cat release-assets/SHA256SUMS
 
       - name: Attest build provenance
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: |
             release-assets/ufaceid-*.tar.gz

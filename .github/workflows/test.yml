@@ -22,7 +22,7 @@ jobs:
       matrix:
         os: [macos-latest, ubuntu-latest]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Linux native build dependencies
         if: runner.os == 'Linux'
@@ -130,7 +130,7 @@ jobs:
       matrix:
         os: [macos-latest, ubuntu-latest]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Test install-macos.sh under stock /bin/bash (3.2)
         if: runner.os == 'macOS'
