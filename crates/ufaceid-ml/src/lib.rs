@@ -393,8 +393,60 @@ pub(crate) fn macos_use_coreml() -> bool {
     cfg!(target_arch = "aarch64")
 }
 
+#[cfg(target_os = "macos")]
+fn macos_coreml_cache_root() -> PathBuf {
+    // Prefer Apple's per-user persistent cache dir (`/var/folders/.../C/`): outside `$HOME`
+    // (allowed inside Seatbelt) and NOT swept by macOS's 3-day `$TMPDIR` (`.../T/`) reaper.
+    const CS_DARWIN_USER_CACHE_DIR: i32 = 65538;
+    unsafe extern "C" {
+        fn confstr(name: i32, buf: *mut u8, len: usize) -> usize;
+    }
+    let mut buf = [0u8; 4096];
+    let n = unsafe { confstr(CS_DARWIN_USER_CACHE_DIR, buf.as_mut_ptr(), buf.len()) };
+    if n > 1 && n <= buf.len() {
+        if let Ok(s) = std::str::from_utf8(&buf[..n - 1]) {
+            let trimmed = s.trim_end_matches('/');
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed).join("ufaceid-coreml-cache");
+            }
+        }
+    }
+    std::env::temp_dir().join("ufaceid-coreml-cache")
+}
+
+#[cfg(target_os = "macos")]
+fn ensure_private_dir(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    if std::fs::create_dir_all(path).is_err() {
+        return false;
+    }
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+    true
+}
+
+#[cfg(target_os = "macos")]
+fn build_coreml_session_with_cache(
+    make_base_builder: &impl Fn() -> Result<ort::session::builder::SessionBuilder, MlError>,
+    model_path: &Path,
+    cache_dir: &Path,
+) -> Result<Session, MlError> {
+    let mut coreml = ort::ep::CoreML::default()
+        .with_static_input_shapes(true)
+        .with_model_format(ort::ep::coreml::ModelFormat::MLProgram)
+        .with_specialization_strategy(ort::ep::coreml::SpecializationStrategy::FastPrediction);
+    if ensure_private_dir(cache_dir) {
+        coreml = coreml.with_model_cache_dir(cache_dir.to_string_lossy());
+    }
+    let mut builder = make_base_builder()?
+        .with_execution_providers([coreml.build()])
+        .map_err(|e| MlError::Runtime(e.to_string()))?;
+    builder
+        .commit_from_file(model_path)
+        .map_err(|e| MlError::Runtime(e.to_string()))
+}
+
 /// Builds an ONNX Runtime session with hardware acceleration:
-///   - macOS ARM64: CoreML Execution Provider (Apple Neural Engine + GPU) with CPU fallback
+///   - macOS ARM64: CoreML Execution Provider (Apple Neural Engine + GPU) with self-healing cache & CPU fallback
 ///   - macOS x86_64: Multi-threaded AVX2/FMA CPU EP by default (opt-in CoreML via `UFACEID_MACOS_COREML=1`)
 ///   - Linux: optional OpenVINO / CUDA feature EPs with fast multi-threaded CPU fallback
 pub(crate) fn build_session_with_integrity(
@@ -424,29 +476,38 @@ pub(crate) fn build_session_with_integrity(
             .map_err(|e| MlError::Runtime(e.to_string()))
     };
 
-    let builder = make_base_builder()?;
-
     #[cfg(target_os = "macos")]
-    let mut builder = if macos_use_coreml() {
-        let mut coreml = ort::ep::CoreML::default()
-            .with_static_input_shapes(true)
-            .with_model_format(ort::ep::coreml::ModelFormat::MLProgram)
-            .with_specialization_strategy(ort::ep::coreml::SpecializationStrategy::FastPrediction);
-        // Per-user 0700 CoreML compiled-graph cache inside macOS $TMPDIR (`/var/folders/...`),
-        // accessible inside `ufaceid-sensor`'s Seatbelt sandbox while isolated from other users.
-        let cache_dir = std::env::temp_dir().join("ufaceid-coreml-cache");
-        if std::fs::create_dir_all(&cache_dir).is_ok() {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&cache_dir, std::fs::Permissions::from_mode(0o700));
-            coreml = coreml.with_model_cache_dir(cache_dir.to_string_lossy());
+    if macos_use_coreml() {
+        let root = macos_coreml_cache_root();
+        let _ = ensure_private_dir(&root);
+        let model_key = model_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("model");
+        let cache_dir = root.join(model_key);
+
+        if let Ok(session) =
+            build_coreml_session_with_cache(&make_base_builder, model_path, &cache_dir)
+        {
+            return Ok(session);
         }
-        match builder.with_execution_providers([coreml.build()]) {
-            Ok(b) => b,
-            Err(_) => make_base_builder()?,
+
+        // Self-heal corrupted or partially reaped `.mlmodelc` cache entries for this model
+        // (isolated per model stem so parallel `FaceEngine::load` threads never race).
+        let _ = std::fs::remove_dir_all(&cache_dir);
+        if let Ok(session) =
+            build_coreml_session_with_cache(&make_base_builder, model_path, &cache_dir)
+        {
+            return Ok(session);
         }
-    } else {
-        builder
-    };
+
+        // Final fallback: run on CPU EP rather than permanently wedging Face ID unlock.
+        return make_base_builder()?
+            .commit_from_file(model_path)
+            .map_err(|e| MlError::Runtime(e.to_string()));
+    }
+
+    let builder = make_base_builder()?;
 
     #[cfg(all(target_os = "linux", feature = "openvino"))]
     let mut builder = builder
@@ -459,7 +520,6 @@ pub(crate) fn build_session_with_integrity(
         .map_err(|e| MlError::Runtime(e.to_string()))?;
 
     #[cfg(not(any(
-        target_os = "macos",
         all(target_os = "linux", feature = "openvino"),
         all(target_os = "linux", feature = "cuda")
     )))]
@@ -580,5 +640,51 @@ mod tests {
             t_pad.elapsed().as_millis()
         );
         assert!((0.0..=1.0).contains(&p));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_coreml_cache_uses_persistent_cache_dir_and_self_heals() {
+        let root = macos_coreml_cache_root();
+        let root_str = root.to_string_lossy();
+        assert!(
+            root_str.ends_with("/C/ufaceid-coreml-cache"),
+            "expected DARWIN_USER_CACHE_DIR (/C/), got {root_str}"
+        );
+
+        let pad = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../models/2.7_80x80_MiniFASNetV2.onnx");
+        if !pad.exists() || !macos_use_coreml() {
+            return;
+        }
+
+        // First load populates the per-model CoreML cache.
+        let _ = build_session_with_integrity(&pad, true).expect("initial CoreML load");
+
+        // Simulate macOS dirhelper partially deleting files inside compiled_model.mlmodelc.
+        let model_cache = root.join("2.7_80x80_MiniFASNetV2");
+        fn corrupt_mlmodelc(dir: &Path) {
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.file_name().and_then(|n| n.to_str()) == Some("compiled_model.mlmodelc") {
+                        if let Ok(inner) = std::fs::read_dir(&p) {
+                            for f in inner.flatten() {
+                                let fp = f.path();
+                                if fp.is_file() && fp.file_name().and_then(|n| n.to_str()) != Some("model.mil") {
+                                    let _ = std::fs::remove_file(fp);
+                                }
+                            }
+                        }
+                    } else if p.is_dir() {
+                        corrupt_mlmodelc(&p);
+                    }
+                }
+            }
+        }
+        corrupt_mlmodelc(&model_cache);
+
+        // Must automatically wipe the broken per-model cache and succeed on retry.
+        let _ = build_session_with_integrity(&pad, true).expect("self-healed CoreML load");
     }
 }
