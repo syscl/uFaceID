@@ -11,12 +11,12 @@ fn main() {
         println!("cargo:rerun-if-env-changed=ORT_PREFER_DYNAMIC_LINK");
 
         // Ensure `cargo test -p ufaceid-ml` resolves `@rpath/libonnxruntime.*.dylib` cleanly.
-        println!("cargo:rustc-link-arg-tests=-Wl,-rpath,@executable_path");
-        println!("cargo:rustc-link-arg-tests=-Wl,-rpath,@executable_path/..");
-        println!("cargo:rustc-link-arg-tests=-Wl,-rpath,/usr/local/libexec/ufaceid");
+        println!("cargo:rustc-link-arg=-Wl,-rpath,@executable_path");
+        println!("cargo:rustc-link-arg=-Wl,-rpath,@executable_path/..");
+        println!("cargo:rustc-link-arg=-Wl,-rpath,/usr/local/libexec/ufaceid");
         if let Ok(lib_dir) = std::env::var("ORT_LIB_PATH").or_else(|_| std::env::var("ORT_LIB_LOCATION")) {
             if !lib_dir.is_empty() {
-                println!("cargo:rustc-link-arg-tests=-Wl,-rpath,{lib_dir}");
+                println!("cargo:rustc-link-arg=-Wl,-rpath,{lib_dir}");
             }
         }
     }
