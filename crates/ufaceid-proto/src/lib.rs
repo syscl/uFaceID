@@ -12,7 +12,7 @@ use std::time::Duration;
 use zeroize::Zeroizing;
 
 #[cfg(target_os = "macos")]
-pub const DEFAULT_SOCKET_PATH: &str = "/var/run/ufaceid/ufaceidd.sock";
+pub const DEFAULT_SOCKET_PATH: &str = "/var/run/ufaceid.sock";
 #[cfg(not(target_os = "macos"))]
 pub const DEFAULT_SOCKET_PATH: &str = "/run/ufaceid/ufaceidd.sock";
 

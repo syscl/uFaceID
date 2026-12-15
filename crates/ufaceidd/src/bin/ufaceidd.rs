@@ -674,6 +674,51 @@ fn handle_client(
     }
 }
 
+#[cfg(target_os = "macos")]
+fn try_activate_launchd_socket(name: &std::ffi::CStr) -> io::Result<Option<UnixListener>> {
+    use std::os::unix::io::FromRawFd;
+
+    unsafe extern "C" {
+        fn launch_activate_socket(
+            name: *const std::ffi::c_char,
+            fds: *mut *mut libc::c_int,
+            cnt: *mut libc::size_t,
+        ) -> libc::c_int;
+    }
+
+    let mut fds: *mut libc::c_int = std::ptr::null_mut();
+    let mut cnt: libc::size_t = 0;
+    let rc = unsafe { launch_activate_socket(name.as_ptr(), &mut fds, &mut cnt) };
+    if rc == libc::ESRCH || rc == libc::ENOENT {
+        return Ok(None);
+    }
+    if rc != 0 {
+        return Err(io::Error::from_raw_os_error(rc));
+    }
+    if fds.is_null() || cnt == 0 {
+        if !fds.is_null() {
+            unsafe { libc::free(fds.cast()) };
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "launch_activate_socket returned 0 descriptors",
+        ));
+    }
+
+    let fd = unsafe { *fds };
+    for i in 1..cnt {
+        unsafe { libc::close(*fds.add(i)) };
+    }
+    unsafe {
+        libc::free(fds.cast());
+        let flags = libc::fcntl(fd, libc::F_GETFD);
+        if flags >= 0 {
+            let _ = libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+        }
+        Ok(Some(UnixListener::from_raw_fd(fd)))
+    }
+}
+
 fn bind_socket(path: &Path, mode: u32) -> io::Result<UnixListener> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -745,11 +790,28 @@ fn main() {
         }),
     };
 
-    let listener = match bind_socket(&cfg.socket, cfg.socket_mode) {
-        Ok(l) => l,
-        Err(e) => {
-            eprintln!("ufaceidd: failed to bind {}: {e}", cfg.socket.display());
-            std::process::exit(1);
+    let (listener, via_launchd) = {
+        #[cfg(target_os = "macos")]
+        let activated = match try_activate_launchd_socket(c"Listeners") {
+            Ok(opt) => opt,
+            Err(e) => {
+                eprintln!("ufaceidd: launch_activate_socket failed: {e}");
+                std::process::exit(1);
+            }
+        };
+        #[cfg(not(target_os = "macos"))]
+        let activated: Option<UnixListener> = None;
+
+        if let Some(l) = activated {
+            (l, true)
+        } else {
+            match bind_socket(&cfg.socket, cfg.socket_mode) {
+                Ok(l) => (l, false),
+                Err(e) => {
+                    eprintln!("ufaceidd: failed to bind {}: {e}", cfg.socket.display());
+                    std::process::exit(1);
+                }
+            }
         }
     };
 
@@ -760,8 +822,9 @@ fn main() {
     let active_clients = Arc::new(AtomicUsize::new(0));
 
     eprintln!(
-        "ufaceidd listening on {} (uid={daemon_uid}, vault={}, liveness={})",
+        "ufaceidd listening on {} (via={}, uid={daemon_uid}, vault={}, liveness={})",
         cfg.socket.display(),
+        if via_launchd { "launchd" } else { "bind" },
         cfg.vault_dir.display(),
         cfg.liveness.as_str()
     );
@@ -786,5 +849,16 @@ fn main() {
             }
             Err(e) => eprintln!("ufaceidd: accept error: {e}"),
         }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn launchd_socket_activation_falls_back_cleanly_outside_launchd() {
+        let res = try_activate_launchd_socket(c"Listeners").expect("non-launchd fallback");
+        assert!(res.is_none());
     }
 }
