@@ -33,8 +33,9 @@ CLI_DEST="/usr/local/bin/ufaceid"
 MODELS_DEST="/usr/local/share/ufaceid/models"
 VAULT_ROOT="/var/lib/ufaceid"
 VAULT_DIR="$VAULT_ROOT/vault"
-RUN_DIR="/var/run/ufaceid"
-SOCKET_PATH="$RUN_DIR/ufaceidd.sock"
+# Bound by PID 1 `launchd` via LaunchDaemon `Sockets` (`launch_activate_socket`) so non-root
+# `_ufaceid` never needs write access to `/var/run` and survives every macOS reboot cleanly.
+SOCKET_PATH="/var/run/ufaceid.sock"
 LOG_DIR="/var/log/ufaceid"
 DAEMON_PLIST="/Library/LaunchDaemons/io.ufaceid.daemon.plist"
 AGENT_PLIST="/Library/LaunchAgents/io.ufaceid.lockagent.plist"
@@ -345,8 +346,9 @@ install_services() {
     /bin/launchctl bootout "gui/$target_uid" "$AGENT_PLIST" >/dev/null 2>&1 || true
   fi
 
-  # Remove any legacy /tmp sockets or /tmp log files from older installs!
-  rm -f "$SOCKET_PATH" /var/run/ufaceid.sock /tmp/ufaceid-sensor.sock /tmp/ufaceid-lockagent.log
+  # Remove any legacy sockets or /tmp log files from older installs!
+  rm -f "$SOCKET_PATH" /var/run/ufaceid/ufaceidd.sock /var/db/ufaceid/ufaceidd.sock /tmp/ufaceid-sensor.sock /tmp/ufaceid-lockagent.log
+  rmdir /var/run/ufaceid /var/db/ufaceid >/dev/null 2>&1 || true
 
   local agent_log_xml=""
   if [ -n "$target_home" ] && [ -d "$target_home/Library/Logs" ]; then
@@ -393,6 +395,16 @@ install_services() {
         <string>${AGENT_BIN}</string>
 ${req_xml}
     </array>
+    <key>Sockets</key>
+    <dict>
+        <key>Listeners</key>
+        <dict>
+            <key>SockPathName</key>
+            <string>${SOCKET_PATH}</string>
+            <key>SockPathMode</key>
+            <integer>438</integer>
+        </dict>
+    </dict>
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>
@@ -517,13 +529,12 @@ run_install() {
   fi
 
   echo "==> Installing hardened rootless uFaceID binaries (${INSTALLED_VERSION_NOTE}), pinned models, and _ufaceid vault..."
-  mkdir -p /usr/local/bin /usr/local/libexec "$LIBEXEC_DIR" "$VAULT_DIR" "$RUN_DIR" "$LOG_DIR"
+  mkdir -p /usr/local/bin /usr/local/libexec "$LIBEXEC_DIR" "$VAULT_DIR" "$LOG_DIR"
   /usr/sbin/chown root:wheel /usr/local/libexec "$LIBEXEC_DIR"
   chmod 0755 /usr/local/libexec "$LIBEXEC_DIR"
 
-  /usr/sbin/chown -R "${SERVICE_USER}:${SERVICE_USER}" "$VAULT_ROOT" "$RUN_DIR"
+  /usr/sbin/chown -R "${SERVICE_USER}:${SERVICE_USER}" "$VAULT_ROOT"
   chmod 0700 "$VAULT_ROOT" "$VAULT_DIR"
-  chmod 0755 "$RUN_DIR"
   /usr/sbin/chown "${SERVICE_USER}:wheel" "$LOG_DIR"
   chmod 0750 "$LOG_DIR"
 
@@ -749,8 +760,8 @@ case "$cmd" in
     fi
     rm -f "$DAEMON_PLIST" "$AGENT_PLIST" "$CLI_DEST" "$DAEMON_BIN" "$AGENT_BIN" "$SENSOR_BIN" \
       "${LIBEXEC_DIR}/manage.sh" "${LIBEXEC_DIR}"/libonnxruntime*.dylib \
-      "$SOCKET_PATH" /var/run/ufaceid.sock /tmp/ufaceid-sensor.sock /tmp/ufaceid-lockagent.log
-    rmdir "$RUN_DIR" "$LIBEXEC_DIR" >/dev/null 2>&1 || true
+      "$SOCKET_PATH" /var/run/ufaceid/ufaceidd.sock /var/db/ufaceid/ufaceidd.sock /tmp/ufaceid-sensor.sock /tmp/ufaceid-lockagent.log
+    rmdir /var/run/ufaceid /var/db/ufaceid "$LIBEXEC_DIR" >/dev/null 2>&1 || true
     rm -rf /usr/local/share/ufaceid "$LOG_DIR"
     remove_legacy_sudo_pam
 

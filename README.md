@@ -93,7 +93,7 @@ flowchart TD
     subgraph MAC["macOS Rootless Split (No Private SkyLight APIs)"]
         M_VAULTD["ufaceidd --mode vault (user _ufaceid)"]
         M_VAULT["/var/lib/ufaceid/vault (0700 _ufaceid, Time Machine excluded)"]
-        M_SOCK["/var/run/ufaceid/ufaceidd.sock (LOCAL_PEERTOKEN + SecCode + CS_RUNTIME)"]
+        M_SOCK["/var/run/ufaceid.sock (launchd socket-activated, LOCAL_PEERTOKEN + SecCode + CS_RUNTIME)"]
         M_AGENT["ufaceid-lockagent (584 KB zero-ML, Hardened Runtime)"]
         M_SENS["ufaceid-sensor (Seatbelt confined, 1080p + 5 ONNX models)"]
         M_LW["Apple-signed com.apple.loginwindow (Stock Lock Screen)"]

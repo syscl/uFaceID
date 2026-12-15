@@ -7,7 +7,7 @@
 //!   - Spawns the ephemeral Seatbelt-sandboxed `ufaceid-sensor` worker on demand ONLY while
 //!     locked & awake over an anonymous kernel `socketpair(AF_UNIX)` (zero `/tmp` sockets!).
 //!   - Submits captured feature samples outbound to the rootless `_ufaceid` `ufaceidd` daemon
-//!     over `/var/run/ufaceid/ufaceidd.sock`, authenticated by `LOCAL_PEERTOKEN` + `SecCode`
+//!     over `/var/run/ufaceid.sock` (`launchd` socket-activated), authenticated by `LOCAL_PEERTOKEN` + `SecCode`
 //!     (`CS_RUNTIME` Hardened Runtime).
 //!   - Defaults to `--wait-for-input` so `Ctrl+Cmd+Q` while seated stays locked until you
 //!     return and nudge the mouse / press a key (or explicitly pass `--no-delay`).
